@@ -749,8 +749,9 @@ ssize_t proc_hdmi_edid_write(struct file *file, const char __user *user_buffer, 
 
 ssize_t proc_hdmi_edid_snapshot_read(struct file *file, char __user *user_buffer, size_t count, loff_t *offset)
 {
-    if (hdmi_edid_snapshot_buffer_length == EDID_BUFFER_SIZE) {
-        snprintf(hdmi_edid_snapshot_buffer, sizeof(hdmi_edid_snapshot_buffer), "unknown\n");
+    if (hdmi_edid_snapshot_buffer_length != EDID_BUFFER_SIZE) {
+        static const char unknown[] = "unknown\n";
+        return simple_read_from_buffer(user_buffer, count, offset, unknown, sizeof(unknown) - 1);
     }
     return simple_read_from_buffer(user_buffer, count, offset, hdmi_edid_snapshot_buffer, hdmi_edid_snapshot_buffer_length);
 }
@@ -3196,11 +3197,15 @@ static int __init lt6911_manage_init(void)
     }
 
     // read EDID from chip to buffer
-    hdmi_edid_snapshot_buffer_length = EDID_BUFFER_SIZE;
-    if (lt6911_edid_read(hdmi_edid_snapshot_buffer, hdmi_edid_snapshot_buffer_length) < 0) {
+    hdmi_edid_snapshot_buffer_length = 0;
+    if (lt6911_edid_read(hdmi_edid_snapshot_buffer, EDID_BUFFER_SIZE) >= 0) {
+        hdmi_edid_snapshot_buffer_length = EDID_BUFFER_SIZE;
+    } else {
         printk(KERN_WARNING "Failed to read EDID from chip on init, retrying...\n");
         msleep(100);
-        if (lt6911_edid_read(hdmi_edid_snapshot_buffer, hdmi_edid_snapshot_buffer_length) < 0) {
+        if (lt6911_edid_read(hdmi_edid_snapshot_buffer, EDID_BUFFER_SIZE) >= 0) {
+            hdmi_edid_snapshot_buffer_length = EDID_BUFFER_SIZE;
+        } else {
             printk(KERN_WARNING "EDID read failed on init, continuing anyway\n");
         }
     }
@@ -3238,7 +3243,7 @@ module_init(lt6911_manage_init);
 module_exit(lt6911_manage_exit);
 
 MODULE_LICENSE("GPL");
-MODULE_VERSION("0.0.35");
+MODULE_VERSION("0.0.36");
 MODULE_AUTHOR("Z2Z-BuGu");
 MODULE_AUTHOR("916BGAI");
 MODULE_DESCRIPTION("NanoKVM-Pro HDMI Module Management");
