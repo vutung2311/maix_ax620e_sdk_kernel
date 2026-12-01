@@ -18,6 +18,7 @@
 #include <linux/of_device.h>
 #include <linux/slab.h>
 #include <linux/clk.h>
+#include <linux/soc/axera/ax_cpu_clk.h>
 #include <dt-bindings/clock/ax620e-clock.h>
 #include "clk-axera.h"
 
@@ -82,6 +83,12 @@ static const char *clk_h_ssi_sel[] __initdata = { "cpll_24m", "epll_125m", "cpll
 static const char *clk_cpu_sel[] __initdata = { "cpll_24m", "cpll_208m", "epll_500m", "npll_800m", "cpupll_1200m" };
 static const char *clk_bus_flash_sel[] __initdata = { "cpll_24m", "epll_125m", "cpll_208m", "cpll_312m" };
 
+/* Dedicated IRQ-safe lock for cpu_clk_base + 0x0 muxes so fast_switch never waits on axera_clk_lock. */
+static DEFINE_SPINLOCK(axera_cpu_mux_lock);
+static void __iomem *axera_cpu_mux_reg;
+#define AX620X_CPU_MUX_SHIFT 2
+#define AX620X_CPU_MUX_MASK 0x7U
+
 static struct axera_mux_clock ax620x_mux_clks_cpu[] __initdata = {
 	{AX620X_CLK_H_SSI_SEL, "clk_h_ssi_sel", clk_h_ssi_sel, ARRAY_SIZE(clk_h_ssi_sel), CLK_SET_RATE_PARENT | CLK_IGNORE_UNUSED, 0x0, 7, 3, 0, NULL,},
 	{AX620X_CLK_CPU_SEL, "clk_cpu_sel", clk_cpu_sel, ARRAY_SIZE(clk_cpu_sel), CLK_SET_RATE_PARENT | CLK_IGNORE_UNUSED, 0x0, 2, 3, 0, NULL,},
@@ -98,6 +105,44 @@ static struct axera_divider_clock ax620x_div_clks_cpu[] __initdata = {
 	{AX620X_CLK_H_SSI_DIVN, "clk_h_ssi_divn", "clk_h_ssi_sel", CLK_SET_RATE_PARENT | CLK_IGNORE_UNUSED, 0xC, 0xC, 11, 7, 4, 0, NULL,},
 };
 
+bool axera_cpu_clk_fast_available(void)
+{
+	return axera_cpu_mux_reg != NULL;
+}
+EXPORT_SYMBOL_GPL(axera_cpu_clk_fast_available);
+
+u8 axera_cpu_clk_fast_get_mux(void)
+{
+	if (!axera_cpu_mux_reg)
+		return 0;
+
+	return (readl_relaxed(axera_cpu_mux_reg) >> AX620X_CPU_MUX_SHIFT) &
+	       AX620X_CPU_MUX_MASK;
+}
+EXPORT_SYMBOL_GPL(axera_cpu_clk_fast_get_mux);
+
+int axera_cpu_clk_fast_set_mux(u8 idx)
+{
+	unsigned long flags;
+	u32 val;
+
+	if (!axera_cpu_mux_reg || idx >= ARRAY_SIZE(clk_cpu_sel))
+		return -EINVAL;
+
+	spin_lock_irqsave(&axera_cpu_mux_lock, flags);
+	val = readl_relaxed(axera_cpu_mux_reg);
+	if (((val >> AX620X_CPU_MUX_SHIFT) & AX620X_CPU_MUX_MASK) != idx) {
+		val &= ~(AX620X_CPU_MUX_MASK << AX620X_CPU_MUX_SHIFT);
+		val |= ((u32)idx << AX620X_CPU_MUX_SHIFT);
+		writel_relaxed(val, axera_cpu_mux_reg);
+		(void)readl_relaxed(axera_cpu_mux_reg);
+	}
+	spin_unlock_irqrestore(&axera_cpu_mux_lock, flags);
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(axera_cpu_clk_fast_set_mux);
+
 static void __init ax620x_clk_cpu_clk_init(struct device_node *np)
 {
 
@@ -106,9 +151,10 @@ static void __init ax620x_clk_cpu_clk_init(struct device_node *np)
 	if (!clk_data_top)
 		return;
 
-	axera_clk_register_mux(ax620x_mux_clks_cpu, ARRAY_SIZE(ax620x_mux_clks_cpu), clk_data_top);
+	axera_clk_register_mux_locked(ax620x_mux_clks_cpu, ARRAY_SIZE(ax620x_mux_clks_cpu), clk_data_top, &axera_cpu_mux_lock);
 	axera_clk_register_gate(ax620x_gate_clks_cpu, ARRAY_SIZE(ax620x_gate_clks_cpu), clk_data_top);
 	axera_clk_register_divider(ax620x_div_clks_cpu, ARRAY_SIZE(ax620x_div_clks_cpu), clk_data_top);
+	axera_cpu_mux_reg = clk_data_top->base + 0x0;
 }
 
 CLK_OF_DECLARE(ax620x_clk_cpu_glb, "axera,ax620x-cpu-clk", ax620x_clk_cpu_clk_init);

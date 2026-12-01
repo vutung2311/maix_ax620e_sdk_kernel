@@ -171,6 +171,8 @@ int axera_clk_register_fixed_rate(const struct axera_fixed_rate_clock *,
 				int, struct axera_clock_data *);
 int axera_clk_register_fixed_factor(const struct axera_fixed_factor_clock *,
 				int, struct axera_clock_data *);
+int axera_clk_register_mux_locked(const struct axera_mux_clock *, int,
+				struct axera_clock_data *, spinlock_t *);
 int axera_clk_register_mux(const struct axera_mux_clock *, int,
 				struct axera_clock_data *);
 int axera_clk_register_divider(const struct axera_divider_clock *,

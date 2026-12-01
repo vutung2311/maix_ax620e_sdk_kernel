@@ -26,18 +26,23 @@
 
 		opp00 {
 			opp-hz = /bits/ 64 <24000000>;
+			clock-latency-ns = <100000>;
 		};
 		opp01 {
 			opp-hz = /bits/ 64 <208000000>;
+			clock-latency-ns = <100000>;
 		};
 		opp02 {
 			opp-hz = /bits/ 64 <500000000>;
+			clock-latency-ns = <100000>;
 		};
 		opp03 {
 			opp-hz = /bits/ 64 <800000000>;
+			clock-latency-ns = <100000>;
 		};
 		opp04 {
 			opp-hz = /bits/ 64 <1200000000>;
+			clock-latency-ns = <100000>;
 		};
 	};
 

@@ -18,6 +18,7 @@
 #include <linux/errno.h>
 #include <linux/types.h>
 #include <linux/slab.h>
+#include <linux/ktime.h>
 #include <asm/uaccess.h>
 #include <linux/of_platform.h>
 #include <linux/miscdevice.h>
@@ -118,20 +119,9 @@ void ax_raw_spin_unlock_irqrestore(raw_spinlock_t *lock, unsigned long *flags)
 	atomic_dec(&dw_timer->spinlock_count);
 }
 
-static inline s64 ax_timespec64_to_us(void)
+static inline s64 ax_ktime_us(void)
 {
-	struct timespec64 ts;
-	u64 tm;
-	ktime_get_real_ts64(&ts);
-	/* Prevent multiplication overflow / underflow */
-	if (ts.tv_sec >= KTIME_SEC_MAX)
-		return KTIME_MAX;
-
-	if (ts.tv_sec <= KTIME_SEC_MIN)
-		return KTIME_MIN;
-	tm = (ts.tv_sec * NSEC_PER_SEC) + ts.tv_nsec;
-	do_div(tm, NSEC_PER_USEC);
-	return tm;
+	return ktime_to_us(ktime_get());
 }
 
 struct ax_hrtimer *ax_hrtimer_rb_search(struct rb_root *root, int new)
@@ -249,19 +239,93 @@ static int ax_hrtimer_init(struct ax_hrtimer *timer)
 
 static void ax_dw_apb_timer_start(struct ax_hrtimer *timer)
 {
+	unsigned long delay_us = timer->delay ? timer->delay : 1;
+
 	dw_timer->arg = timer;
-	dw_apb_timer_start(HZ_PER_USEC * timer->delay);
+	dw_apb_timer_start(HZ_PER_USEC * delay_us);
 }
 
-static void ax_hrtimer_cancel(struct ax_hrtimer *timer)
+static void ax_hrtimer_rearm_next_locked(s64 now)
 {
-	do {
-		if (atomic_read(&timer->timer_wake) == 1)
-			return;
-		else {
-			udelay(10);
+	struct rb_node *node = rb_first(&ax_hrtimer_rbroot);
+	struct ax_hrtimer *next_timer;
+	unsigned long elapsed;
+
+	if (!node) {
+		dw_timer->arg = NULL;
+		return;
+	}
+
+	next_timer = rb_entry(node, struct ax_hrtimer, node);
+	elapsed = (now > next_timer->start_time) ?
+		  (unsigned long)(now - next_timer->start_time) : 0;
+	if (next_timer->expires > elapsed) {
+		next_timer->delay = next_timer->expires - elapsed;
+	} else {
+		next_timer->start_time = now;
+		next_timer->expires = 50;
+		next_timer->delay = 50;
+	}
+	ax_dw_apb_timer_start(next_timer);
+}
+
+static void ax_hrtimer_enqueue_locked(struct ax_hrtimer *timer, s64 now)
+{
+	struct rb_node *node = rb_first(&ax_hrtimer_rbroot);
+	struct ax_hrtimer *last_timer;
+	unsigned long elapsed, remaining;
+
+	timer->start_time = now;
+	if (!node) {
+		while (ax_hrtimer_init(timer) == RETRY)
+			timer->delay += 1;
+		ax_dw_apb_timer_start(timer);
+		return;
+	}
+
+	last_timer = rb_entry(node, struct ax_hrtimer, node);
+	elapsed = (now > last_timer->start_time) ?
+		  (unsigned long)(now - last_timer->start_time) : 0;
+	if (elapsed >= last_timer->expires) {
+		while (ax_hrtimer_init(timer) == RETRY)
+			timer->delay += 1;
+		return;
+	}
+
+	remaining = last_timer->expires - elapsed;
+	if (timer->expires >= remaining) {
+		if (timer->expires == remaining)
+			timer->delay += 1;
+		while (ax_hrtimer_init(timer) == RETRY)
+			timer->delay += 1;
+		return;
+	}
+
+	dw_apb_timer_end();
+	while (timer->delay > 1 && ax_hrtimer_init(timer) == RETRY)
+		timer->delay -= 1;
+	while (ax_hrtimer_init(timer) == RETRY)
+		timer->delay += 1;
+	ax_dw_apb_timer_start(timer);
+}
+
+static void ax_hrtimer_cancel_sleep(struct ax_hrtimer *timer)
+{
+	unsigned long flags;
+
+	ax_raw_spin_lock_irqsave(&dw_timer->ax_hrtimer_lock, &flags);
+	if (!atomic_read(&timer->timer_wake)) {
+		bool was_active = (dw_timer->arg == timer);
+
+		rb_erase(&timer->node, &ax_hrtimer_rbroot);
+		timer->task = NULL;
+		atomic_set(&timer->timer_wake, TASK_AWAKENED);
+		if (was_active) {
+			dw_apb_timer_end();
+			ax_hrtimer_rearm_next_locked(ax_ktime_us());
 		}
-	} while (!atomic_read(&timer->timer_wake));
+	}
+	ax_raw_spin_unlock_irqrestore(&dw_timer->ax_hrtimer_lock, &flags);
 }
 
 void ax_hrtimer_destroy(struct ax_hrtimer *timer)
@@ -277,160 +341,51 @@ EXPORT_SYMBOL(ax_hrtimer_destroy);
 
 static long ax_hrtimer_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
-	struct ax_hrtimer *ptimer, *last_timer;
 	unsigned long time_udelay = 0;
-	unsigned long flags;
-	unsigned long current_delay_us;
-	unsigned long current_task_delay;
-	s64 now;
-	struct rb_node *node;
 	void __user *argp = (void __user *)arg;
+
 	if (copy_from_user(&time_udelay, argp, sizeof(time_udelay)))
 		return -EFAULT;
 
-	/*if (time_udelay < MIN_TIME_DELAY)
-	   return -EINVAL; */
-
 	switch (cmd) {
 	case AX_HRTIMER_USLEEP:
-		now = ax_timespec64_to_us();
-		ptimer = ax_hrtimer_alloc();
-		if (!ptimer)
-			return -1;
-		ptimer->task = current;
-		ptimer->function = NULL;
-		ptimer->delay = time_udelay;
-		ptimer->start_time = now;
-		ptimer->expires = time_udelay;
-		atomic_set(&ptimer->timer_wake, TASK_SLEEP);
-		ax_raw_spin_lock_irqsave(&dw_timer->ax_hrtimer_lock, &flags);
-
-		node = rb_first(&ax_hrtimer_rbroot);
-		if (node == NULL) {
-			if (ax_hrtimer_init(ptimer) == RETRY) {
-				printk(KERN_ERR "ax_hrtimer_init logic error %d\n", __LINE__);
-			}
-			ax_dw_apb_timer_start(ptimer);
-		} else {
-			last_timer = rb_entry(node, struct ax_hrtimer, node);
-			current_delay_us = now - last_timer->start_time;
-			if (current_delay_us >= last_timer->expires) {
-				while (ax_hrtimer_init(ptimer) == RETRY) {
-					ptimer->delay += 1;
-				}
-			} else if (current_delay_us < last_timer->expires) {
-				current_task_delay = last_timer->expires - current_delay_us;
-				if (time_udelay >= current_task_delay) {
-					if (time_udelay == current_task_delay)
-						ptimer->delay += 1;
-					while (ax_hrtimer_init(ptimer) == RETRY) {
-						ptimer->delay += 1;
-					}
-				} else if (time_udelay < current_task_delay) {
-					dw_apb_timer_end();
-					while (ax_hrtimer_init(ptimer) == RETRY) {
-						if (ptimer->delay == 0) {
-							kfree(ptimer);
-							ax_dw_apb_timer_start(last_timer);
-							ax_raw_spin_unlock_irqrestore(&dw_timer->ax_hrtimer_lock, &flags);
-							return 0;
-						} else {
-							ptimer->delay -= 1;
-                                        	};
-					}
-					ax_dw_apb_timer_start(ptimer);
-				}
-			}
-		}
-
-		__set_current_state(TASK_INTERRUPTIBLE);
-		ax_raw_spin_unlock_irqrestore(&dw_timer->ax_hrtimer_lock, &flags);
-
-		do {
-			if (likely(ptimer->task))
-				freezable_schedule();
-
-			ax_hrtimer_cancel(ptimer);
-
-		} while (ptimer->task && !signal_pending(current));
-		__set_current_state(TASK_RUNNING);
-		kfree(ptimer);
-		break;
+		return ax_usleep(time_udelay);
 	default:
 		return -EINVAL;
 	}
-
-	return 0;
 }
 
 long ax_usleep(unsigned long use)
 {
-	struct ax_hrtimer *ptimer, *last_timer;
-	unsigned long time_udelay = 0;
+	struct ax_hrtimer timer;
 	unsigned long flags;
-	unsigned long current_delay_us;
-	unsigned long current_task_delay;
-	s64 now;
-	struct rb_node *node;
 
-	time_udelay = use;
+	if (!use)
+		return 0;
+
 	BUG_ON(in_interrupt());
-	now = ax_timespec64_to_us();
-	ptimer = ax_hrtimer_alloc();
-	if (!ptimer)
-		return -1;
-	ptimer->task = current;
-	ptimer->function = NULL;
-	ptimer->delay = time_udelay;
-	ptimer->start_time = now;
-	ptimer->expires = time_udelay;
-	atomic_set(&ptimer->timer_wake, TASK_SLEEP);
+
+	memset(&timer, 0, sizeof(timer));
+	timer.task = current;
+	timer.delay = use;
+	timer.expires = use;
+	atomic_set(&timer.timer_wake, TASK_SLEEP);
+
 	ax_raw_spin_lock_irqsave(&dw_timer->ax_hrtimer_lock, &flags);
-
-	node = rb_first(&ax_hrtimer_rbroot);
-	if (node == NULL) {
-		if (ax_hrtimer_init(ptimer) == RETRY) {
-			printk(KERN_ERR "ax_hrtimer_init logic error %d\n", __LINE__);
-		}
-		ax_dw_apb_timer_start(ptimer);
-	} else {
-		last_timer = rb_entry(node, struct ax_hrtimer, node);
-		current_delay_us = now - last_timer->start_time;
-		if (current_delay_us >= last_timer->expires) {
-			while (ax_hrtimer_init(ptimer) == RETRY) {
-				ptimer->delay += 1;
-			}
-		} else if (current_delay_us < last_timer->expires) {
-			current_task_delay = last_timer->expires - current_delay_us;
-			if (time_udelay >= current_task_delay) {
-				if (time_udelay == current_task_delay)
-					ptimer->delay += 1;
-
-				while (ax_hrtimer_init(ptimer) == RETRY) {
-					ptimer->delay += 1;
-				}
-			} else if (time_udelay < current_task_delay) {
-				dw_apb_timer_end();
-				while (ax_hrtimer_init(ptimer) == RETRY) {
-					ptimer->delay -= 1;
-				}
-				ax_dw_apb_timer_start(ptimer);
-			}
-		}
-	}
-
-	__set_current_state(TASK_INTERRUPTIBLE);
+	ax_hrtimer_enqueue_locked(&timer, ax_ktime_us());
 	ax_raw_spin_unlock_irqrestore(&dw_timer->ax_hrtimer_lock, &flags);
 
-	do {
-		if (likely(ptimer->task))
-			freezable_schedule();
-
-		ax_hrtimer_cancel(ptimer);
-
-	} while (ptimer->task && !signal_pending(current));
+	for (;;) {
+		set_current_state(TASK_INTERRUPTIBLE);
+		if (atomic_read_acquire(&timer.timer_wake))
+			break;
+		if (signal_pending(current)) {
+			ax_hrtimer_cancel_sleep(&timer);
+			break;
+		}
+		freezable_schedule();
+	}
 	__set_current_state(TASK_RUNNING);
-	kfree(ptimer);
 
 	return 0;
 }
@@ -440,67 +395,24 @@ EXPORT_SYMBOL(ax_usleep);
 int ax_hrtimer_start(struct ax_hrtimer *timer)
 {
 	unsigned long flags;
-	struct ax_hrtimer *last_timer;
-	unsigned long time_udelay = 0;
-	unsigned long current_delay_us;
-	unsigned long current_task_delay;
-	s64 now;
-	struct rb_node *node;
-	now = ax_timespec64_to_us();
-	if(timer->expires != 0) {
+
+	if (IS_ERR_OR_NULL(timer))
+		return -1;
+
+	if (timer->expires != 0)
 		timer->delay = timer->expires;
-        } else {
+	else
 		timer->expires = timer->delay;
-        }
 
-	time_udelay = timer->expires;
 	timer->task = NULL;
-	timer->start_time = now;
-
-	if(IS_ERR_OR_NULL(timer)) {
+	if (timer->function != NULL && timer->task != NULL)
 		return -1;
-	}
-
-	if((timer->function != NULL) && (timer->task != NULL)) {
-		return -1;
-	}
 
 	ax_raw_spin_lock_irqsave(&dw_timer->ax_hrtimer_lock, &flags);
-
-	node = rb_first(&ax_hrtimer_rbroot);
-	if (node == NULL) {
-		if (ax_hrtimer_init(timer) == RETRY) {
-			printk(KERN_ERR "ax_hrtimer_init logic error %d\n", __LINE__);
-		}
-		ax_dw_apb_timer_start(timer);
-	} else {
-		last_timer = rb_entry(node, struct ax_hrtimer, node);
-		current_delay_us = now - last_timer->start_time;
-		if (current_delay_us >= last_timer->expires) {
-			while (ax_hrtimer_init(timer) == RETRY) {
-				timer->delay += 1;
-			}
-		} else if (current_delay_us < last_timer->expires) {
-			current_task_delay = last_timer->expires - current_delay_us;
-			if (time_udelay >= current_task_delay) {
-				if (time_udelay == current_task_delay)
-					timer->delay += 1;
-
-				while (ax_hrtimer_init(timer) == RETRY) {
-					timer->delay += 1;
-				}
-			} else if (time_udelay < current_task_delay) {
-				dw_apb_timer_end();
-				while (ax_hrtimer_init(timer) == RETRY) {
-					timer->delay -= 1;
-				}
-				ax_dw_apb_timer_start(timer);
-			}
-		}
-	}
+	ax_hrtimer_enqueue_locked(timer, ax_ktime_us());
 	ax_raw_spin_unlock_irqrestore(&dw_timer->ax_hrtimer_lock, &flags);
-	return 0;
 
+	return 0;
 }
 
 EXPORT_SYMBOL(ax_hrtimer_start);
@@ -508,11 +420,8 @@ EXPORT_SYMBOL(ax_hrtimer_start);
 int ax_hrtimer_stop(struct ax_hrtimer *timer)
 {
 	unsigned long flags;
-	struct ax_hrtimer *current_timer;
 	struct ax_hrtimer *this_timer = NULL;
-	s64 now;
 	struct rb_node *node;
-	unsigned long current_delay_us;
 
 	ax_raw_spin_lock_irqsave(&dw_timer->ax_hrtimer_lock, &flags);
 
@@ -527,38 +436,18 @@ int ax_hrtimer_stop(struct ax_hrtimer *timer)
 		}
 	}
 
-	if(this_timer == NULL) {
+	if (this_timer == NULL) {
 		printk(KERN_ERR "ax_hrtimer_stop not found timer %d\n", __LINE__);
 		ax_raw_spin_unlock_irqrestore(&dw_timer->ax_hrtimer_lock, &flags);
 		return -1;
 	}
 
-
 	if (dw_timer->arg != timer) {
 		rb_erase(&timer->node, &ax_hrtimer_rbroot);
-	} else if (dw_timer->arg == timer) {
-
+	} else {
 		dw_apb_timer_end();
 		rb_erase(&timer->node, &ax_hrtimer_rbroot);
-		node = rb_first(&ax_hrtimer_rbroot);
-		if (node == NULL) {
-			ax_raw_spin_unlock_irqrestore(&dw_timer->ax_hrtimer_lock, &flags);
-			return 0;// rb tree is empty
-		}
-		current_timer = rb_entry(node, struct ax_hrtimer, node);
-		now = ax_timespec64_to_us();
-		current_delay_us = now - current_timer->start_time;
-		if (current_timer->expires > current_delay_us) {
-			current_timer->delay = current_timer->expires - current_delay_us;
-			ax_dw_apb_timer_start(current_timer);
-		} else if (current_timer->expires <= current_delay_us) {
-				/*Simply deal with some penalties for the current timer,
-				 *otherwise you will have to continue traversing the rb trees
-				 */
-				current_timer->expires =+50;
-				current_timer->delay = 50;//50 us
-				ax_dw_apb_timer_start(current_timer);
-		}
+		ax_hrtimer_rearm_next_locked(ax_ktime_us());
 	}
 	ax_raw_spin_unlock_irqrestore(&dw_timer->ax_hrtimer_lock, &flags);
 	return 0;
@@ -584,34 +473,34 @@ static irqreturn_t dw_apb_timer_irq(int irq, void *data)
 	struct rb_node *node;
 	unsigned long flags;
 	s64 now;
-	struct ax_hrtimer *timer,*next_timer;
+	struct ax_hrtimer *timer, *next_timer;
 	unsigned long current_delay_us;
 	struct task_struct *task = NULL;
-
-	timer = (struct ax_hrtimer *)dw_timer->arg;
-	if (timer == NULL) {
-		printk(KERN_ERR "ax hrtimer logic error\n");
-		return IRQ_HANDLED;
-	}
-
-	disable_irq_nosync(dw_timer->irq);
 
 	ax_raw_spin_lock_irqsave(&dw_timer->ax_hrtimer_lock, &flags);
 	dw_apb_timer_end();
 	if (dw_timer->eoi)
 		dw_timer->eoi();
 
+	timer = (struct ax_hrtimer *)dw_timer->arg;
+	dw_timer->arg = NULL;
+	if (!timer) {
+		ax_raw_spin_unlock_irqrestore(&dw_timer->ax_hrtimer_lock, &flags);
+		return IRQ_HANDLED;
+	}
+
+	now = ax_ktime_us();
 	task = timer->task;
 	if (task) {
 		ax_hrtimer_rb_erase(timer);
 		timer->task = NULL;
-		atomic_inc(&timer->timer_wake);
+		/* Release guarantees timer fields are no longer touched once waiter observes timer_wake. */
+		atomic_set_release(&timer->timer_wake, TASK_AWAKENED);
 		wake_up_process(task);
 	} else if (timer->function) {
-		if(AX_HRTIMER_NORESTART == timer->function(timer->private)){
+		if (AX_HRTIMER_NORESTART == timer->function(timer->private)) {
 			rb_erase(&timer->node, &ax_hrtimer_rbroot);
-		} else {//restart mode
-			now = ax_timespec64_to_us();
+		} else {
 			timer->delay = timer->expires;
 			timer->task = NULL;
 			timer->start_time = now;
@@ -622,22 +511,21 @@ static irqreturn_t dw_apb_timer_irq(int irq, void *data)
 	for (; node; ) {
 		timer = rb_entry(node, struct ax_hrtimer, node);
 		node = rb_next(node);
-		now = ax_timespec64_to_us();
-		current_delay_us = now - timer->start_time;
+		current_delay_us = (now > timer->start_time) ?
+				   (unsigned long)(now - timer->start_time) : 0;
 		if (timer->expires > current_delay_us) {
 			timer->delay = timer->expires - current_delay_us;
-		} else if (timer->expires <= current_delay_us) {
+		} else {
 			task = timer->task;
 			if (task) {
 				rb_erase(&timer->node, &ax_hrtimer_rbroot);
 				timer->task = NULL;
-				atomic_inc(&timer->timer_wake);
+				atomic_set_release(&timer->timer_wake, TASK_AWAKENED);
 				wake_up_process(task);
 			} else if (timer->function) {
 				if (AX_HRTIMER_NORESTART == timer->function(timer->private)) {
 					rb_erase(&timer->node, &ax_hrtimer_rbroot);
-				} else { //restart mode
-					now = ax_timespec64_to_us();
+				} else {
 					timer->delay = timer->expires;
 					timer->task = NULL;
 					timer->start_time = now;
@@ -649,14 +537,9 @@ static irqreturn_t dw_apb_timer_irq(int irq, void *data)
 	node = rb_first(&ax_hrtimer_rbroot);
 	if (node != NULL) {
 		next_timer = rb_entry(node, struct ax_hrtimer, node);
-		if (next_timer != NULL) {
-			ax_dw_apb_timer_start(next_timer);
-		} else {
-			ax_hrtimer_rbroot = RB_ROOT;
-                }
+		ax_dw_apb_timer_start(next_timer);
 	}
 	ax_raw_spin_unlock_irqrestore(&dw_timer->ax_hrtimer_lock, &flags);
-	enable_irq(dw_timer->irq);
 	return IRQ_HANDLED;
 }
 

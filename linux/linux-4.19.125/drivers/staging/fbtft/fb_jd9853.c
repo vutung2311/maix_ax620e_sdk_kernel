@@ -2,10 +2,10 @@
 /*
  * FB driver for the JD9853 LCD Controller
  */
-#define DEBUG
 #include <linux/bitops.h>
 #include <linux/delay.h>
 #include <linux/init.h>
+#include <linux/irq.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <video/mipi_display.h>
@@ -17,6 +17,7 @@
 #include <linux/gpio.h>
 #include <linux/workqueue.h>
 #include <linux/timer.h>
+#include <asm/unaligned.h>
 
 #include "fbtft.h"
 
@@ -37,24 +38,25 @@ struct jd9853_priv_data {
 	struct device *dev;
 	struct fbtft_par *par;
 	struct mutex io_lock;
+	struct mutex buf_lock;
 
 	int gpio_te;
 	int irq_te;
 	bool te_enabled;
+	bool te_irq_active;
+	spinlock_t te_lock;
 	atomic_t _pending_frame;
 
 	struct workqueue_struct *te_wq;
-    struct work_struct te_work;
+	struct work_struct te_work;
 	struct work_struct rst_work;
 	struct timer_list te_timer;
 
-	u8* frame_buf;
-	u8* tx_buf;
-    size_t frame_buf_size;
-    spinlock_t frame_lock;
+	u8 *frame_buf;
+	u8 *tx_buf;
+	size_t frame_buf_size;
 
 	atomic_t te_irq_count;
-	int prev_te_irq_count;
 };
 
 static void te_work_handler(struct work_struct *work);
@@ -63,10 +65,34 @@ static void lcd_reset_handler(struct work_struct *work);
 static void te_timer_handler(struct timer_list *t);
 static int set_var(struct fbtft_par *par);
 static void set_addr_win(struct fbtft_par *par, int xs, int ys, int xe, int ye);
-static int jd9853_fbtft_write_buf16_bus8(struct fbtft_par *par, const u16 *src, size_t len);
-static void memcpy_reverse32(u8 *dst, const u8 *src, size_t len);
+static int jd9853_write_frame(struct fbtft_par *par, const u8 *src, size_t len);
+static void jd9853_copy_swap_u16_pairs(u8 *dst, const u8 *src, size_t len);
 static int write_vmem_te(struct fbtft_par *par, size_t offset, size_t len);
-static void init_lcd(struct jd9853_priv_data* panel);
+static void init_lcd(struct jd9853_priv_data *panel);
+
+static void jd9853_te_irq_arm(struct jd9853_priv_data *panel)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&panel->te_lock, flags);
+	if (panel->te_enabled && !panel->te_irq_active) {
+		panel->te_irq_active = true;
+		enable_irq(panel->irq_te);
+	}
+	spin_unlock_irqrestore(&panel->te_lock, flags);
+}
+
+static void jd9853_te_irq_disarm_in_isr(struct jd9853_priv_data *panel)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&panel->te_lock, flags);
+	if (panel->te_irq_active) {
+		panel->te_irq_active = false;
+		disable_irq_nosync(panel->irq_te);
+	}
+	spin_unlock_irqrestore(&panel->te_lock, flags);
+}
 
 static inline bool panel_pending_frame(struct jd9853_priv_data *panel)
 {
@@ -97,6 +123,9 @@ static int init_display(struct fbtft_par *par)
 	atomic_set(&panel->te_irq_count, 0);
 
 	mutex_init(&panel->io_lock);
+	mutex_init(&panel->buf_lock);
+	spin_lock_init(&panel->te_lock);
+	panel->te_irq_active = false;
 
 	init_lcd(panel);
 	
@@ -130,7 +159,6 @@ static int init_display(struct fbtft_par *par)
         INIT_WORK(&panel->te_work, te_work_handler);
 		INIT_WORK(&panel->rst_work, lcd_reset_handler);
 		timer_setup(&panel->te_timer, te_timer_handler, 0);
-		mod_timer(&panel->te_timer, jiffies + msecs_to_jiffies(TIMER_INV_MS));
 
 		panel->frame_buf_size = par->info->fix.smem_len;
 		panel->frame_buf = kzalloc(panel->frame_buf_size, GFP_KERNEL);
@@ -151,10 +179,11 @@ static int init_display(struct fbtft_par *par)
 		if (dbgon()) {
 			dev_info(spidev, "2: Alloc %ld bytes mem\n", panel->frame_buf_size);
 		}
-		spin_lock_init(&panel->frame_lock);
 
-        ret = request_irq(panel->irq_te, jd9853_te_irq_handler,
-                          IRQF_TRIGGER_FALLING, "jd9853_te", par);
+		/* Keep TE IRQ disabled at rest; write_vmem_te() enables it only when a frame is queued. */
+		irq_set_status_flags(panel->irq_te, IRQ_NOAUTOEN);
+		ret = request_irq(panel->irq_te, jd9853_te_irq_handler,
+				  IRQF_TRIGGER_FALLING, "jd9853_te", par);
 		
 		if (ret) {
 			dev_err(spidev, "Failed to request TE IRQ: %d\n", ret);
@@ -185,27 +214,34 @@ err_free_panel:
 
 static void jd9853_unregister(struct fbtft_par *par)
 {
-    struct jd9853_priv_data *panel = dev_get_drvdata(&par->spi->dev);
-    if (!panel)
-        return;
+	struct jd9853_priv_data *panel = dev_get_drvdata(&par->spi->dev);
+	unsigned long flags;
 
-    dev_set_drvdata(&par->spi->dev, NULL);
-    cancel_work_sync(&panel->te_work);
-    cancel_work_sync(&panel->rst_work);
+	if (!panel)
+		return;
 
-    if (panel->te_enabled) {
-        del_timer_sync(&panel->te_timer);
-        free_irq(panel->irq_te, par);
+	if (panel->te_enabled) {
+		spin_lock_irqsave(&panel->te_lock, flags);
+		panel->te_enabled = false;
+		panel->te_irq_active = false;
+		spin_unlock_irqrestore(&panel->te_lock, flags);
 
-        if (panel->te_wq) {
-            flush_workqueue(panel->te_wq);
-            destroy_workqueue(panel->te_wq);
-        }
-    }
+		del_timer_sync(&panel->te_timer);
+		free_irq(panel->irq_te, par);
+	}
 
-    kfree(panel->frame_buf);
-    kfree(panel->tx_buf);
-    kfree(panel);
+	cancel_work_sync(&panel->te_work);
+	cancel_work_sync(&panel->rst_work);
+
+	if (panel->te_wq) {
+		flush_workqueue(panel->te_wq);
+		destroy_workqueue(panel->te_wq);
+	}
+
+	dev_set_drvdata(&par->spi->dev, NULL);
+	kfree(panel->frame_buf);
+	kfree(panel->tx_buf);
+	kfree(panel);
 }
 
 static int set_var(struct fbtft_par *par)
@@ -318,79 +354,92 @@ static void set_addr_win(struct fbtft_par *par, int xs, int ys, int xe, int ye)
 	mutex_unlock(&panel->io_lock);
 }
 
-static int jd9853_fbtft_write_buf16_bus8(struct fbtft_par *par, const u16 *src, size_t len)
+static int jd9853_write_frame(struct fbtft_par *par, const u8 *src, size_t len)
 {
-	__be16 *txbuf16 = par->txbuf.buf;
-	size_t remain;
-	size_t to_copy;
-	size_t tx_array_size;
-	int i;
+	size_t remain = len;
+	size_t chunk;
 	int ret = 0;
-	size_t startbyte_size = 0;
-
-	remain = len / 2;
 
 	if (par->gpio.dc != -1)
 		gpio_set_value(par->gpio.dc, 1);
 
-	if (!par->txbuf.buf)
-		return par->fbtftops.write(par, src, len);
-
-	tx_array_size = par->txbuf.len / 2;
+	if (!par->txbuf.buf || !par->txbuf.len)
+		return par->fbtftops.write(par, (void *)src, len);
 
 	if (par->startbyte) {
-		txbuf16 = par->txbuf.buf + 1;
-		tx_array_size -= 2;
-		*(u8 *)(par->txbuf.buf) = par->startbyte | 0x2;
-		startbyte_size = 1;
+		size_t max_payload = par->txbuf.len - 1;
+		u8 *tx = par->txbuf.buf;
+
+		tx[0] = par->startbyte | 0x2;
+		while (remain) {
+			chunk = min(max_payload, remain);
+			memcpy(tx + 1, src, chunk);
+			ret = par->fbtftops.write(par, tx, 1 + chunk);
+			if (ret < 0)
+				return ret;
+			src += chunk;
+			remain -= chunk;
+		}
+		return ret;
 	}
 
+	/* Stream directly from the already byte-swapped frame buffer in PAGE_SIZE chunks. */
+	chunk = par->txbuf.len;
 	while (remain) {
-		to_copy = min(tx_array_size, remain);
-		for (i = 0; i < to_copy; i++)
-			txbuf16[i] = cpu_to_be16(src[i]);
+		size_t to_send = min(chunk, remain);
 
-		src += to_copy;
-		ret = par->fbtftops.write(par, par->txbuf.buf,
-					 startbyte_size + to_copy * 2);
+		ret = par->fbtftops.write(par, (void *)src, to_send);
 		if (ret < 0)
 			return ret;
-		remain -= to_copy;
+		src += to_send;
+		remain -= to_send;
 	}
 
 	return ret;
 }
 
-static void memcpy_reverse32(u8 *dst, const u8 *src, size_t len)
+/*
+ * Fold 32-bit word byte reversal [b0,b1,b2,b3]->[b3,b2,b1,b0] and big-endian
+ * RGB565 conversion [b3,b2]->[b2,b3], [b1,b0]->[b0,b1] into a single ror32(16).
+ */
+static void jd9853_copy_swap_u16_pairs(u8 *dst, const u8 *src, size_t len)
 {
-    size_t i;
+	size_t i;
 
-    for (i = 0; i + 3 < len; i += 4) {
-        dst[i]     = src[i + 3];
-        dst[i + 1] = src[i + 2];
-        dst[i + 2] = src[i + 1];
-        dst[i + 3] = src[i];
-    }
+	for (i = 0; i + 3 < len; i += 4) {
+		u32 w = get_unaligned((const u32 *)(src + i));
+
+		put_unaligned(ror32(w, 16), (u32 *)(dst + i));
+	}
+	if (i + 1 < len) {
+		u16 h = get_unaligned((const u16 *)(src + i));
+
+		dst[i] = h >> 8;
+		dst[i + 1] = h & 0xff;
+	}
 }
 
 static int write_vmem_te(struct fbtft_par *par, size_t offset, size_t len)
 {
-    struct jd9853_priv_data *panel = dev_get_drvdata(&par->spi->dev);
+	struct jd9853_priv_data *panel = dev_get_drvdata(&par->spi->dev);
 
 	if (!panel || !panel->te_enabled)
-        return fbtft_write_vmem16_bus8(par, offset, len);
+		return fbtft_write_vmem16_bus8(par, offset, len);
 
-	if (dbgon()) {
-		dev_info(&par->spi->dev, "TE IRQ count = %d\n", atomic_read(&panel->te_irq_count));
-	}
+	if (dbgon())
+		dev_info(&par->spi->dev, "TE IRQ count = %d\n",
+			 atomic_read(&panel->te_irq_count));
 
-    spin_lock(&panel->frame_lock);
-    memcpy_reverse32(panel->frame_buf, par->info->screen_base, panel->frame_buf_size);
-    spin_unlock(&panel->frame_lock);
-
+	mutex_lock(&panel->buf_lock);
+	jd9853_copy_swap_u16_pairs(panel->frame_buf, par->info->screen_base,
+				   panel->frame_buf_size);
 	atomic_set(&panel->_pending_frame, 1);
+	mod_timer(&panel->te_timer, jiffies + msecs_to_jiffies(TIMER_INV_MS));
+	mutex_unlock(&panel->buf_lock);
 
-    return 0;
+	jd9853_te_irq_arm(panel);
+
+	return 0;
 }
 
 static void init_lcd(struct jd9853_priv_data* panel)
@@ -404,11 +453,11 @@ static void init_lcd(struct jd9853_priv_data* panel)
 	par = panel->par;
 
 	mutex_lock(&panel->io_lock);
-	for (i = 0;i < 2; ++i) {
-		mdelay(100);
+	for (i = 0; i < 2; ++i) {
+		msleep(100);
 
 		par->fbtftops.reset(par);
-		mdelay(50);
+		msleep(50);
 
 		write_reg(par, 0xDF, 0x98, 0x53);
 		write_reg(par, 0xB2, 0x23);
@@ -450,14 +499,14 @@ static void init_lcd(struct jd9853_priv_data* panel)
 		mutex_lock(&panel->io_lock);
 		write_reg(par, 0x11);
 
-		mdelay(120);
+		msleep(120);
 
 		write_reg(par, 0xDE, 0x02);
 		write_reg(par, 0xE5, 0x00, 0x02, 0x00);
 		write_reg(par, 0xDE, 0x00);
 		write_reg(par, 0x29);
 
-		mdelay(10);
+		msleep(10);
 	}
 	mutex_unlock(&panel->io_lock);
 }
@@ -465,92 +514,79 @@ static void init_lcd(struct jd9853_priv_data* panel)
 static irqreturn_t jd9853_te_irq_handler(int irq, void *dev_id)
 {
 	struct fbtft_par *par = dev_id;
-    struct jd9853_priv_data *panel;
+	struct jd9853_priv_data *panel;
 
-    if (!par) {
+	if (!par)
 		return IRQ_NONE;
-	}
-        
-    panel = dev_get_drvdata(&par->spi->dev);
-    if (!panel) {
+
+	panel = dev_get_drvdata(&par->spi->dev);
+	if (!panel || !panel->te_enabled)
 		return IRQ_NONE;
-	}
 
-	if (!panel->te_enabled) {
-		return IRQ_NONE;
-	}
+	atomic_inc(&panel->te_irq_count);
+	jd9853_te_irq_disarm_in_isr(panel);
 
-    atomic_inc(&panel->te_irq_count);
+	if (panel_pending_frame(panel) && !work_pending(&panel->te_work))
+		queue_work(panel->te_wq, &panel->te_work);
 
-    if (panel_pending_frame(panel) && !work_pending(&panel->te_work)) {
-        queue_work(panel->te_wq, &panel->te_work);
-    }
-
-    return IRQ_HANDLED;
+	return IRQ_HANDLED;
 }
 
 static void te_work_handler(struct work_struct *work)
 {
-    struct jd9853_priv_data *panel = container_of(work, struct jd9853_priv_data, te_work);
-    struct fbtft_par *par = panel->par;
+	struct jd9853_priv_data *panel = container_of(work, struct jd9853_priv_data, te_work);
+	struct fbtft_par *par = panel ? panel->par : NULL;
 
-    if (!panel || !par) {
+	if (!panel || !par)
+		return;
+
+	mutex_lock(&panel->buf_lock);
+	if (!atomic_xchg(&panel->_pending_frame, 0)) {
+		mutex_unlock(&panel->buf_lock);
+		if (dbgon())
+			dev_warn(panel->dev, "(!panel->_pending_frame) == true\n");
 		return;
 	}
-        
-    if (!panel_pending_frame(panel)) {
-		dev_warn(panel->dev, "(!panel->_pending_frame) == true\n");
-		return;
-	}
-
-    spin_lock(&panel->frame_lock);
-    memcpy(panel->tx_buf, panel->frame_buf, panel->frame_buf_size);
-    spin_unlock(&panel->frame_lock);
-	atomic_set(&panel->_pending_frame, 0);
+	swap(panel->frame_buf, panel->tx_buf);
+	del_timer(&panel->te_timer);
+	mutex_unlock(&panel->buf_lock);
 
 	mutex_lock(&panel->io_lock);
-    jd9853_fbtft_write_buf16_bus8(par, (u16*)panel->tx_buf, panel->frame_buf_size);
+	jd9853_write_frame(par, panel->tx_buf, panel->frame_buf_size);
 	mutex_unlock(&panel->io_lock);
 
-	if (dbgon()) {
+	if (dbgon())
 		dev_info(panel->dev, "TE triggered frame write done\n");
-	}
 }
 
 static void lcd_reset_handler(struct work_struct *work)
 {
-    struct jd9853_priv_data *panel = container_of(work, struct jd9853_priv_data, rst_work);
-    struct fbtft_par *par = panel->par;
+	struct jd9853_priv_data *panel = container_of(work, struct jd9853_priv_data, rst_work);
+	struct fbtft_par *par = panel ? panel->par : NULL;
 
-    if (!panel || !par){
+	if (!panel || !par)
 		return;
-	}
 
 	init_lcd(panel);
 
-	if (dbgon()) {
-		dev_info(panel->dev, "LCD reset finish\n");
+	if (panel->te_enabled && panel_pending_frame(panel)) {
+		jd9853_te_irq_arm(panel);
+		mod_timer(&panel->te_timer, jiffies + msecs_to_jiffies(TIMER_INV_MS));
 	}
+
+	if (dbgon())
+		dev_info(panel->dev, "LCD reset finish\n");
 }
 
 static void te_timer_handler(struct timer_list *t)
 {
 	struct jd9853_priv_data *panel = container_of(t, struct jd9853_priv_data, te_timer);
-	int cnt;
 
-	if (!panel)
-        return;
+	if (!panel || !panel->te_enabled)
+		return;
 
-	cnt = atomic_read(&panel->te_irq_count);
-	if (cnt == panel->prev_te_irq_count) {
-        if (!work_pending(&panel->rst_work)) {
-			queue_work(panel->te_wq, &panel->rst_work);
-		}   
-    } else {
-        panel->prev_te_irq_count = cnt;
-    }
-
-    mod_timer(&panel->te_timer, jiffies + msecs_to_jiffies(TIMER_INV_MS));
+	if (panel_pending_frame(panel) && !work_pending(&panel->rst_work))
+		queue_work(panel->te_wq, &panel->rst_work);
 }
 
 static struct fbtft_display display = {
@@ -580,4 +616,5 @@ MODULE_ALIAS("platform:jd9853");
 
 MODULE_DESCRIPTION("FB driver for the JD9853 LCD Controller");
 MODULE_AUTHOR("iawak9lkm");
+MODULE_VERSION("0.0.2");
 MODULE_LICENSE("GPL");
