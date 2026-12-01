@@ -299,7 +299,8 @@ static void lt6911_schedule_nosig_poll(void)
 {
     unsigned int delay;
 
-    if (!READ_ONCE(lt6911_powered) || READ_ONCE(lt6911_stopping))
+    if (!READ_ONCE(client) || READ_ONCE(chip_platform) == LT6911_CHIP_UNKNOWN ||
+        !READ_ONCE(lt6911_powered) || READ_ONCE(lt6911_stopping))
         return;
     delay = READ_ONCE(nosig_poll_ms);
     mod_delayed_work(system_wq, &hdmi_poll_work, msecs_to_jiffies(delay));
@@ -389,6 +390,7 @@ ssize_t proc_csi_power_write(struct file *file, const char __user *user_buffer, 
 {
     char buf[16];
     int ret;
+    bool splitter_off;
 
     if (count == 0 || count > sizeof(buf) - 1) {
         return -EINVAL; // Buffer overflow or empty write
@@ -404,13 +406,16 @@ ssize_t proc_csi_power_write(struct file *file, const char __user *user_buffer, 
     if ((strncmp(buf, "on", 2) == 0) || (strncmp(buf, "1", 1) == 0)) {
         mutex_lock(&lt6911_xfer_mutex);
         ret = lt6911_pwr_ctrl(1);
+        splitter_off = (HDMI_PIN >= 0 && strncmp(hdmi_power_buffer, "off", 3) == 0);
         mutex_unlock(&lt6911_xfer_mutex);
         if (ret < 0) {
             return -EIO; // Power control failed
         }
         // Allow LT6911 MCU 250ms to exit power-on reset before querying state,
-        // overriding any stale backed-off poll timer.
-        if (!READ_ONCE(lt6911_stopping))
+        // overriding any stale backed-off poll timer. Skip if the HDMI splitter
+        // is still powered off during cold wake; proc_hdmi_power_write("1") will
+        // schedule the poll once HPD goes high.
+        if (!splitter_off && !READ_ONCE(lt6911_stopping))
             mod_delayed_work(system_wq, &hdmi_poll_work, msecs_to_jiffies(LT6911_POR_SETTLE_MS));
     } else if ((strncmp(buf, "off", 3) == 0) || (strncmp(buf, "0", 1) == 0)) {
         // Cut power and reset mode/proc buffers under lt6911_xfer_mutex before
@@ -713,6 +718,10 @@ ssize_t proc_hdmi_edid_read(struct file *file, char __user *user_buffer, size_t 
 
     mutex_lock(&lt6911_xfer_mutex);
     if (hdmi_edid_buffer_length == 0) {
+        if (!READ_ONCE(lt6911_powered)) {
+            mutex_unlock(&lt6911_xfer_mutex);
+            return -EIO;
+        }
         // Mark the cache valid only once the chip has actually returned it,
         // so a failed read is retried instead of served later as EDID.
         if (lt6911_edid_read(hdmi_edid_buffer, EDID_BUFFER_SIZE) < 0) {
@@ -778,9 +787,11 @@ ssize_t proc_hdmi_edid_write(struct file *file, const char __user *user_buffer, 
         return -EIO; // EDID read failed
     }
 
-    // copy to hdmi_edid_snapshot_buffer
+    // copy to hdmi_edid_snapshot_buffer and hdmi_edid_buffer
     memcpy(hdmi_edid_snapshot_buffer, edid_read_buffer, count);
     hdmi_edid_snapshot_buffer_length = count;
+    memcpy(hdmi_edid_buffer, edid_read_buffer, count);
+    hdmi_edid_buffer_length = count;
 
     // check if read EDID is same as write EDID
     if (memcmp(edid_write_buffer, edid_read_buffer, count) != 0) {
@@ -1178,6 +1189,7 @@ int proc_info_exit(void)
 
 void update_interface_status_buffer(void)
 {
+    static int last_rxi_value = -1;
     int value;
 
     if (HDMI_RXI_PIN >= 0) {
@@ -1190,6 +1202,13 @@ void update_interface_status_buffer(void)
         hdmi_rx_status_buffer_length = strlen(hdmi_rx_status_buffer);
         atomic_inc(&lt6911_ctx.rx_status);
         wake_up_interruptible(&lt6911_ctx.wait_queue);
+        if (last_rxi_value > 0 && value == 0 &&
+            READ_ONCE(client) && READ_ONCE(chip_platform) != LT6911_CHIP_UNKNOWN &&
+            READ_ONCE(lt6911_powered) && !READ_ONCE(lt6911_stopping)) {
+            WRITE_ONCE(nosig_poll_ms, LT6911_NOSIG_POLL_MIN_MS);
+            mod_delayed_work(system_wq, &hdmi_poll_work, msecs_to_jiffies(200));
+        }
+        last_rxi_value = value;
     } else {
         snprintf(hdmi_rx_status_buffer, sizeof(hdmi_rx_status_buffer), "unsupport\n");
         hdmi_rx_status_buffer_length = strlen(hdmi_rx_status_buffer);
@@ -1732,7 +1751,7 @@ int i2c_write_byte(u8 offset, u8 reg, u8 data)
     int retry;
 
     mutex_lock(&lt6911_i2c_mutex);
-    if (!lt6911_powered) {
+    if (!lt6911_powered || !client) {
         mutex_unlock(&lt6911_i2c_mutex);
         return -ENODEV;
     }
@@ -1779,7 +1798,7 @@ int i2c_read_byte(u8 offset, u8 reg, u8 *data)
     int retry;
 
     mutex_lock(&lt6911_i2c_mutex);
-    if (!lt6911_powered) {
+    if (!lt6911_powered || !client) {
         mutex_unlock(&lt6911_i2c_mutex);
         return -ENODEV;
     }
@@ -1830,7 +1849,7 @@ int i2c_write_bytes(u8 offset, u8 reg, u8 *data, u16 len)
     u16 count;
 
     mutex_lock(&lt6911_i2c_mutex);
-    if (!lt6911_powered) {
+    if (!lt6911_powered || !client) {
         mutex_unlock(&lt6911_i2c_mutex);
         return -ENODEV;
     }
@@ -1868,7 +1887,7 @@ int i2c_read_bytes(u8 offset, u8 reg, u8 *data, u16 len)
     u16 count;
 
     mutex_lock(&lt6911_i2c_mutex);
-    if (!lt6911_powered) {
+    if (!lt6911_powered || !client) {
         mutex_unlock(&lt6911_i2c_mutex);
         return -ENODEV;
     }
@@ -1907,7 +1926,7 @@ int i2c_write_bytes(u8 offset, u8 reg, u8 *data, u8 len)
     int ret;
 
     mutex_lock(&lt6911_i2c_mutex);
-    if (!lt6911_powered) {
+    if (!lt6911_powered || !client) {
         mutex_unlock(&lt6911_i2c_mutex);
         return -ENODEV;
     }
@@ -1942,7 +1961,7 @@ int i2c_read_bytes(u8 offset, u8 reg, u8 *data, u8 len)
     int ret;
 
     mutex_lock(&lt6911_i2c_mutex);
-    if (!lt6911_powered) {
+    if (!lt6911_powered || !client) {
         mutex_unlock(&lt6911_i2c_mutex);
         return -ENODEV;
     }
@@ -2577,62 +2596,71 @@ int lt6911_edid_read(u8 *edid_data, u16 edid_size)
 {
     u8 i;
     u8 wr_count = edid_size / LT6911UXC_WR_SIZE;
+    int ret = 0;
 
     // Read EDID data from LT6911UXC
     if (chip_platform == LT6911_CHIP_LT6911UXC) {
         printk(KERN_INFO "Reading EDID...\n");
         // Read
         if (i2c_write_byte(LT6911_SYS_OFFSET, 0xFF, 0x80) != 0) return -1;
-        lt6911_enable();
-        if (i2c_write_byte(LT6911_SYS_OFFSET, 0x5A, 0x84) != 0) return -1;
-        if (i2c_write_byte(LT6911_SYS_OFFSET, 0x5A, 0x80) != 0) return -1;
+        if (lt6911_enable() < 0) return -1;
+        if (i2c_write_byte(LT6911_SYS_OFFSET, 0x5A, 0x84) != 0) { ret = -1; goto lt6911uxc_edid_out; }
+        if (i2c_write_byte(LT6911_SYS_OFFSET, 0x5A, 0x80) != 0) { ret = -1; goto lt6911uxc_edid_out; }
         for (i = 0; i < wr_count; i++) {
-            if (i2c_write_byte(LT6911_SYS_OFFSET, 0x5E, 0x5F) != 0) return -1;
-            if (i2c_write_byte(LT6911_SYS_OFFSET, 0x5A, 0xA0) != 0) return -1;
-            if (i2c_write_byte(LT6911_SYS_OFFSET, 0x5A, 0x80) != 0) return -1;
-            if (i2c_write_byte(LT6911_SYS_OFFSET, 0x5B, 0x01) != 0) return -1;
-            if (i2c_write_byte(LT6911_SYS_OFFSET, 0x5C, 0x80) != 0) return -1;
-            if (i2c_write_byte(LT6911_SYS_OFFSET, 0x5D, 0x00+(LT6911UXC_WR_SIZE*i)) != 0) return -1;
-            if (i2c_write_byte(LT6911_SYS_OFFSET, 0x5A, 0x90) != 0) return -1;
-            if (i2c_write_byte(LT6911_SYS_OFFSET, 0x5A, 0x80) != 0) return -1;
-            if (i2c_write_byte(LT6911_SYS_OFFSET, 0x58, 0x21) != 0) return -1;
-            if (i2c_read_bytes(LT6911_SYS_OFFSET, 0x5F, edid_data+(LT6911UXC_WR_SIZE*i), LT6911UXC_WR_SIZE) != 0) return -1;
+            if (i2c_write_byte(LT6911_SYS_OFFSET, 0x5E, 0x5F) != 0) { ret = -1; goto lt6911uxc_edid_out; }
+            if (i2c_write_byte(LT6911_SYS_OFFSET, 0x5A, 0xA0) != 0) { ret = -1; goto lt6911uxc_edid_out; }
+            if (i2c_write_byte(LT6911_SYS_OFFSET, 0x5A, 0x80) != 0) { ret = -1; goto lt6911uxc_edid_out; }
+            if (i2c_write_byte(LT6911_SYS_OFFSET, 0x5B, 0x01) != 0) { ret = -1; goto lt6911uxc_edid_out; }
+            if (i2c_write_byte(LT6911_SYS_OFFSET, 0x5C, 0x80) != 0) { ret = -1; goto lt6911uxc_edid_out; }
+            if (i2c_write_byte(LT6911_SYS_OFFSET, 0x5D, 0x00+(LT6911UXC_WR_SIZE*i)) != 0) { ret = -1; goto lt6911uxc_edid_out; }
+            if (i2c_write_byte(LT6911_SYS_OFFSET, 0x5A, 0x90) != 0) { ret = -1; goto lt6911uxc_edid_out; }
+            if (i2c_write_byte(LT6911_SYS_OFFSET, 0x5A, 0x80) != 0) { ret = -1; goto lt6911uxc_edid_out; }
+            if (i2c_write_byte(LT6911_SYS_OFFSET, 0x58, 0x21) != 0) { ret = -1; goto lt6911uxc_edid_out; }
+            if (i2c_read_bytes(LT6911_SYS_OFFSET, 0x5F, edid_data+(LT6911UXC_WR_SIZE*i), LT6911UXC_WR_SIZE) != 0) { ret = -1; goto lt6911uxc_edid_out; }
         }
+lt6911uxc_edid_out:
+        lt6911_disable();
+        if (ret < 0)
+            return -1;
     } else if (chip_platform == LT6911_CHIP_LT6911D) {
         printk(KERN_INFO "Reading EDID...\n");
         // Read
         if (i2c_write_byte(LT6911D_MANAGE_OFFSET, 0xEE, 0x01) != 0) return -1;
-        if (i2c_write_byte(LT6911D_MANAGE_OFFSET, 0x5E, 0xDF) != 0) return -1;
-        if (i2c_write_byte(LT6911D_MANAGE_OFFSET, 0x58, 0x00) != 0) return -1;
-        if (i2c_write_byte(LT6911D_MANAGE_OFFSET, 0x59, 0x50) != 0) return -1;
-        if (i2c_write_byte(LT6911D_MANAGE_OFFSET, 0x5A, 0x10) != 0) return -1;
+        if (i2c_write_byte(LT6911D_MANAGE_OFFSET, 0x5E, 0xDF) != 0) { ret = -1; goto lt6911d_edid_out; }
+        if (i2c_write_byte(LT6911D_MANAGE_OFFSET, 0x58, 0x00) != 0) { ret = -1; goto lt6911d_edid_out; }
+        if (i2c_write_byte(LT6911D_MANAGE_OFFSET, 0x59, 0x50) != 0) { ret = -1; goto lt6911d_edid_out; }
+        if (i2c_write_byte(LT6911D_MANAGE_OFFSET, 0x5A, 0x10) != 0) { ret = -1; goto lt6911d_edid_out; }
         msleep(1);
-        if (i2c_write_byte(LT6911D_MANAGE_OFFSET, 0x5A, 0x00) != 0) return -1;
-        if (i2c_write_byte(LT6911D_MANAGE_OFFSET, 0x58, 0x21) != 0) return -1;
+        if (i2c_write_byte(LT6911D_MANAGE_OFFSET, 0x5A, 0x00) != 0) { ret = -1; goto lt6911d_edid_out; }
+        if (i2c_write_byte(LT6911D_MANAGE_OFFSET, 0x58, 0x21) != 0) { ret = -1; goto lt6911d_edid_out; }
         for (i = 0; i < wr_count; i++) {
-            if (i2c_write_byte(LT6911D_DATA_OFFSET, 0x03, 0xBF) != 0) return -1;
+            if (i2c_write_byte(LT6911D_DATA_OFFSET, 0x03, 0xBF) != 0) { ret = -1; goto lt6911d_edid_out; }
             msleep(1);
-            if (i2c_write_byte(LT6911D_DATA_OFFSET, 0x03, 0xFF) != 0) return -1;
-            if (i2c_write_byte(LT6911D_MANAGE_OFFSET, 0x5A, 0x04) != 0) return -1;
+            if (i2c_write_byte(LT6911D_DATA_OFFSET, 0x03, 0xFF) != 0) { ret = -1; goto lt6911d_edid_out; }
+            if (i2c_write_byte(LT6911D_MANAGE_OFFSET, 0x5A, 0x04) != 0) { ret = -1; goto lt6911d_edid_out; }
             msleep(1);
-            if (i2c_write_byte(LT6911D_MANAGE_OFFSET, 0x5A, 0x00) != 0) return -1;
-            if (i2c_write_byte(LT6911D_MANAGE_OFFSET, 0x5E, 0x5F) != 0) return -1;
-            if (i2c_write_byte(LT6911D_MANAGE_OFFSET, 0x5A, 0x20) != 0) return -1;
+            if (i2c_write_byte(LT6911D_MANAGE_OFFSET, 0x5A, 0x00) != 0) { ret = -1; goto lt6911d_edid_out; }
+            if (i2c_write_byte(LT6911D_MANAGE_OFFSET, 0x5E, 0x5F) != 0) { ret = -1; goto lt6911d_edid_out; }
+            if (i2c_write_byte(LT6911D_MANAGE_OFFSET, 0x5A, 0x20) != 0) { ret = -1; goto lt6911d_edid_out; }
             msleep(1);
-            if (i2c_write_byte(LT6911D_MANAGE_OFFSET, 0x5A, 0x00) != 0) return -1;
-            if (i2c_write_byte(LT6911D_MANAGE_OFFSET, 0x5B, 0x00) != 0) return -1;
-            if (i2c_write_byte(LT6911D_MANAGE_OFFSET, 0x5C, 0x80) != 0) return -1;
-            if (i2c_write_byte(LT6911D_MANAGE_OFFSET, 0x5D, 0x00+(LT6911D_WR_SIZE*i)) != 0) return -1;
-            if (i2c_write_byte(LT6911D_MANAGE_OFFSET, 0x5A, 0x10) != 0) return -1;
+            if (i2c_write_byte(LT6911D_MANAGE_OFFSET, 0x5A, 0x00) != 0) { ret = -1; goto lt6911d_edid_out; }
+            if (i2c_write_byte(LT6911D_MANAGE_OFFSET, 0x5B, 0x00) != 0) { ret = -1; goto lt6911d_edid_out; }
+            if (i2c_write_byte(LT6911D_MANAGE_OFFSET, 0x5C, 0x80) != 0) { ret = -1; goto lt6911d_edid_out; }
+            if (i2c_write_byte(LT6911D_MANAGE_OFFSET, 0x5D, 0x00+(LT6911D_WR_SIZE*i)) != 0) { ret = -1; goto lt6911d_edid_out; }
+            if (i2c_write_byte(LT6911D_MANAGE_OFFSET, 0x5A, 0x10) != 0) { ret = -1; goto lt6911d_edid_out; }
             msleep(1);
-            if (i2c_write_byte(LT6911D_MANAGE_OFFSET, 0x5A, 0x00) != 0) return -1;
-            if (i2c_read_bytes(LT6911D_MANAGE_OFFSET, 0x5F, edid_data+(LT6911D_WR_SIZE*i), LT6911D_WR_SIZE) != 0) return -1;
+            if (i2c_write_byte(LT6911D_MANAGE_OFFSET, 0x5A, 0x00) != 0) { ret = -1; goto lt6911d_edid_out; }
+            if (i2c_read_bytes(LT6911D_MANAGE_OFFSET, 0x5F, edid_data+(LT6911D_WR_SIZE*i), LT6911D_WR_SIZE) != 0) { ret = -1; goto lt6911d_edid_out; }
             msleep(10);
         }
-        if (i2c_write_byte(LT6911D_MANAGE_OFFSET, 0x5A, 0x08) != 0) return -1;
+        if (i2c_write_byte(LT6911D_MANAGE_OFFSET, 0x5A, 0x08) != 0) { ret = -1; goto lt6911d_edid_out; }
         msleep(1);
-        if (i2c_write_byte(LT6911D_MANAGE_OFFSET, 0x5A, 0x00) != 0) return -1;
-        if (i2c_write_byte(LT6911D_MANAGE_OFFSET, 0x58, 0x00) != 0) return -1;
+        if (i2c_write_byte(LT6911D_MANAGE_OFFSET, 0x5A, 0x00) != 0) { ret = -1; goto lt6911d_edid_out; }
+lt6911d_edid_out:
+        if (i2c_write_byte(LT6911D_MANAGE_OFFSET, 0x58, 0x00) != 0 && ret == 0) ret = -1;
+        if (i2c_write_byte(LT6911D_MANAGE_OFFSET, 0xEE, 0x00) != 0 && ret == 0) ret = -1;
+        if (ret < 0)
+            return -1;
     } else {
         printk(KERN_ERR "Not currently supporting EDID reading outside of LT6911UXC\n");
         return -1;
@@ -2780,57 +2808,66 @@ int lt6911_str_write(u8 *str, u16 len)
 int lt6911_str_read(u8 *str)
 {
     int i = 0;
+    int ret = 0;
     // Read String data from LT6911UXC
     if (chip_platform == LT6911_CHIP_LT6911UXC) {
         printk(KERN_INFO "Reading String...\n");
         // Read
         if (i2c_write_byte(LT6911_SYS_OFFSET, 0xFF, 0x80) != 0) return -1;
-        lt6911_enable();
-        if (i2c_write_byte(LT6911_SYS_OFFSET, 0x5A, 0x84) != 0) return -1;
-        if (i2c_write_byte(LT6911_SYS_OFFSET, 0x5A, 0x80) != 0) return -1;
-        if (i2c_write_byte(LT6911_SYS_OFFSET, 0x5E, 0x5F) != 0) return -1;
-        if (i2c_write_byte(LT6911_SYS_OFFSET, 0x5A, 0xA0) != 0) return -1;
-        if (i2c_write_byte(LT6911_SYS_OFFSET, 0x5A, 0x80) != 0) return -1;
-        if (i2c_write_byte(LT6911_SYS_OFFSET, 0x5B, 0x01) != 0) return -1;
-        if (i2c_write_byte(LT6911_SYS_OFFSET, 0x5C, 0x81) != 0) return -1;
-        if (i2c_write_byte(LT6911_SYS_OFFSET, 0x5D, 0x00) != 0) return -1;
-        if (i2c_write_byte(LT6911_SYS_OFFSET, 0x5A, 0x90) != 0) return -1;
-        if (i2c_write_byte(LT6911_SYS_OFFSET, 0x5A, 0x80) != 0) return -1;
-        if (i2c_write_byte(LT6911_SYS_OFFSET, 0x58, 0x21) != 0) return -1;
-        if (i2c_read_bytes(LT6911_SYS_OFFSET, 0x5F, str, LT6911UXC_WR_SIZE) != 0) return -1;
+        if (lt6911_enable() < 0) return -1;
+        if (i2c_write_byte(LT6911_SYS_OFFSET, 0x5A, 0x84) != 0) { ret = -1; goto lt6911uxc_str_out; }
+        if (i2c_write_byte(LT6911_SYS_OFFSET, 0x5A, 0x80) != 0) { ret = -1; goto lt6911uxc_str_out; }
+        if (i2c_write_byte(LT6911_SYS_OFFSET, 0x5E, 0x5F) != 0) { ret = -1; goto lt6911uxc_str_out; }
+        if (i2c_write_byte(LT6911_SYS_OFFSET, 0x5A, 0xA0) != 0) { ret = -1; goto lt6911uxc_str_out; }
+        if (i2c_write_byte(LT6911_SYS_OFFSET, 0x5A, 0x80) != 0) { ret = -1; goto lt6911uxc_str_out; }
+        if (i2c_write_byte(LT6911_SYS_OFFSET, 0x5B, 0x01) != 0) { ret = -1; goto lt6911uxc_str_out; }
+        if (i2c_write_byte(LT6911_SYS_OFFSET, 0x5C, 0x81) != 0) { ret = -1; goto lt6911uxc_str_out; }
+        if (i2c_write_byte(LT6911_SYS_OFFSET, 0x5D, 0x00) != 0) { ret = -1; goto lt6911uxc_str_out; }
+        if (i2c_write_byte(LT6911_SYS_OFFSET, 0x5A, 0x90) != 0) { ret = -1; goto lt6911uxc_str_out; }
+        if (i2c_write_byte(LT6911_SYS_OFFSET, 0x5A, 0x80) != 0) { ret = -1; goto lt6911uxc_str_out; }
+        if (i2c_write_byte(LT6911_SYS_OFFSET, 0x58, 0x21) != 0) { ret = -1; goto lt6911uxc_str_out; }
+        if (i2c_read_bytes(LT6911_SYS_OFFSET, 0x5F, str, LT6911UXC_WR_SIZE) != 0) { ret = -1; goto lt6911uxc_str_out; }
+lt6911uxc_str_out:
+        lt6911_disable();
+        if (ret < 0)
+            return -1;
     } else if (chip_platform == LT6911_CHIP_LT6911D) {
         printk(KERN_INFO "Reading String...\n");
         // Read
         if (i2c_write_byte(LT6911D_MANAGE_OFFSET, 0xEE, 0x01) != 0) return -1;
-        if (i2c_write_byte(LT6911D_MANAGE_OFFSET, 0x5E, 0xDF) != 0) return -1;
-        if (i2c_write_byte(LT6911D_MANAGE_OFFSET, 0x58, 0x00) != 0) return -1;
-        if (i2c_write_byte(LT6911D_MANAGE_OFFSET, 0x59, 0x50) != 0) return -1;
-        if (i2c_write_byte(LT6911D_MANAGE_OFFSET, 0x5A, 0x10) != 0) return -1;
+        if (i2c_write_byte(LT6911D_MANAGE_OFFSET, 0x5E, 0xDF) != 0) { ret = -1; goto lt6911d_str_out; }
+        if (i2c_write_byte(LT6911D_MANAGE_OFFSET, 0x58, 0x00) != 0) { ret = -1; goto lt6911d_str_out; }
+        if (i2c_write_byte(LT6911D_MANAGE_OFFSET, 0x59, 0x50) != 0) { ret = -1; goto lt6911d_str_out; }
+        if (i2c_write_byte(LT6911D_MANAGE_OFFSET, 0x5A, 0x10) != 0) { ret = -1; goto lt6911d_str_out; }
         msleep(1);
-        if (i2c_write_byte(LT6911D_MANAGE_OFFSET, 0x5A, 0x00) != 0) return -1;
-        if (i2c_write_byte(LT6911D_MANAGE_OFFSET, 0x58, 0x21) != 0) return -1;
-        if (i2c_write_byte(LT6911D_DATA_OFFSET, 0x03, 0xBF) != 0) return -1;
+        if (i2c_write_byte(LT6911D_MANAGE_OFFSET, 0x5A, 0x00) != 0) { ret = -1; goto lt6911d_str_out; }
+        if (i2c_write_byte(LT6911D_MANAGE_OFFSET, 0x58, 0x21) != 0) { ret = -1; goto lt6911d_str_out; }
+        if (i2c_write_byte(LT6911D_DATA_OFFSET, 0x03, 0xBF) != 0) { ret = -1; goto lt6911d_str_out; }
         msleep(1);
-        if (i2c_write_byte(LT6911D_DATA_OFFSET, 0x03, 0xFF) != 0) return -1;
-        if (i2c_write_byte(LT6911D_MANAGE_OFFSET, 0x5A, 0x04) != 0) return -1;
+        if (i2c_write_byte(LT6911D_DATA_OFFSET, 0x03, 0xFF) != 0) { ret = -1; goto lt6911d_str_out; }
+        if (i2c_write_byte(LT6911D_MANAGE_OFFSET, 0x5A, 0x04) != 0) { ret = -1; goto lt6911d_str_out; }
         msleep(1);
-        if (i2c_write_byte(LT6911D_MANAGE_OFFSET, 0x5A, 0x00) != 0) return -1;
-        if (i2c_write_byte(LT6911D_MANAGE_OFFSET, 0x5E, 0x5F) != 0) return -1;
-        if (i2c_write_byte(LT6911D_MANAGE_OFFSET, 0x5A, 0x20) != 0) return -1;
+        if (i2c_write_byte(LT6911D_MANAGE_OFFSET, 0x5A, 0x00) != 0) { ret = -1; goto lt6911d_str_out; }
+        if (i2c_write_byte(LT6911D_MANAGE_OFFSET, 0x5E, 0x5F) != 0) { ret = -1; goto lt6911d_str_out; }
+        if (i2c_write_byte(LT6911D_MANAGE_OFFSET, 0x5A, 0x20) != 0) { ret = -1; goto lt6911d_str_out; }
         msleep(1);
-        if (i2c_write_byte(LT6911D_MANAGE_OFFSET, 0x5A, 0x00) != 0) return -1;
-        if (i2c_write_byte(LT6911D_MANAGE_OFFSET, 0x5B, 0x00) != 0) return -1;
-        if (i2c_write_byte(LT6911D_MANAGE_OFFSET, 0x5C, 0x81) != 0) return -1;
-        if (i2c_write_byte(LT6911D_MANAGE_OFFSET, 0x5D, 0x00+(LT6911D_WR_SIZE*i)) != 0) return -1;
-        if (i2c_write_byte(LT6911D_MANAGE_OFFSET, 0x5A, 0x10) != 0) return -1;
+        if (i2c_write_byte(LT6911D_MANAGE_OFFSET, 0x5A, 0x00) != 0) { ret = -1; goto lt6911d_str_out; }
+        if (i2c_write_byte(LT6911D_MANAGE_OFFSET, 0x5B, 0x00) != 0) { ret = -1; goto lt6911d_str_out; }
+        if (i2c_write_byte(LT6911D_MANAGE_OFFSET, 0x5C, 0x81) != 0) { ret = -1; goto lt6911d_str_out; }
+        if (i2c_write_byte(LT6911D_MANAGE_OFFSET, 0x5D, 0x00+(LT6911D_WR_SIZE*i)) != 0) { ret = -1; goto lt6911d_str_out; }
+        if (i2c_write_byte(LT6911D_MANAGE_OFFSET, 0x5A, 0x10) != 0) { ret = -1; goto lt6911d_str_out; }
         msleep(1);
-        if (i2c_write_byte(LT6911D_MANAGE_OFFSET, 0x5A, 0x00) != 0) return -1;
-        if (i2c_read_bytes(LT6911D_MANAGE_OFFSET, 0x5F, str, LT6911D_WR_SIZE) != 0) return -1;
+        if (i2c_write_byte(LT6911D_MANAGE_OFFSET, 0x5A, 0x00) != 0) { ret = -1; goto lt6911d_str_out; }
+        if (i2c_read_bytes(LT6911D_MANAGE_OFFSET, 0x5F, str, LT6911D_WR_SIZE) != 0) { ret = -1; goto lt6911d_str_out; }
         msleep(10);
-        if (i2c_write_byte(LT6911D_MANAGE_OFFSET, 0x5A, 0x08) != 0) return -1;
+        if (i2c_write_byte(LT6911D_MANAGE_OFFSET, 0x5A, 0x08) != 0) { ret = -1; goto lt6911d_str_out; }
         msleep(1);
-        if (i2c_write_byte(LT6911D_MANAGE_OFFSET, 0x5A, 0x00) != 0) return -1;
-        if (i2c_write_byte(LT6911D_MANAGE_OFFSET, 0x58, 0x00) != 0) return -1;
+        if (i2c_write_byte(LT6911D_MANAGE_OFFSET, 0x5A, 0x00) != 0) { ret = -1; goto lt6911d_str_out; }
+lt6911d_str_out:
+        if (i2c_write_byte(LT6911D_MANAGE_OFFSET, 0x58, 0x00) != 0 && ret == 0) ret = -1;
+        if (i2c_write_byte(LT6911D_MANAGE_OFFSET, 0xEE, 0x00) != 0 && ret == 0) ret = -1;
+        if (ret < 0)
+            return -1;
 
     } else {
         printk(KERN_ERR "Not currently supporting String reading outside of LT6911UXC\n");
@@ -3063,7 +3100,8 @@ static void get_hdmi_info_handler(struct work_struct *work)
     u8 signal_state = 0;
     int ret;
 
-    if (!READ_ONCE(lt6911_powered) || READ_ONCE(lt6911_stopping))
+    if (!READ_ONCE(client) || READ_ONCE(chip_platform) == LT6911_CHIP_UNKNOWN ||
+        !READ_ONCE(lt6911_powered) || READ_ONCE(lt6911_stopping))
         return;
 
     // Defer probing if chip is still within the power-on settling window (250ms)
@@ -3261,6 +3299,7 @@ static int __init lt6911_manage_init(void)
 
     // read EDID from chip to buffer
     hdmi_edid_snapshot_buffer_length = 0;
+    hdmi_edid_buffer_length = 0;
     if (lt6911_edid_read(hdmi_edid_snapshot_buffer, EDID_BUFFER_SIZE) >= 0) {
         hdmi_edid_snapshot_buffer_length = EDID_BUFFER_SIZE;
     } else {
@@ -3271,6 +3310,10 @@ static int __init lt6911_manage_init(void)
         } else {
             printk(KERN_WARNING "EDID read failed on init, continuing anyway\n");
         }
+    }
+    if (hdmi_edid_snapshot_buffer_length == EDID_BUFFER_SIZE) {
+        memcpy(hdmi_edid_buffer, hdmi_edid_snapshot_buffer, EDID_BUFFER_SIZE);
+        hdmi_edid_buffer_length = EDID_BUFFER_SIZE;
     }
 
     // Restart Chip
@@ -3306,7 +3349,7 @@ module_init(lt6911_manage_init);
 module_exit(lt6911_manage_exit);
 
 MODULE_LICENSE("GPL");
-MODULE_VERSION("0.0.37");
+MODULE_VERSION("0.0.38");
 MODULE_AUTHOR("Z2Z-BuGu");
 MODULE_AUTHOR("916BGAI");
 MODULE_DESCRIPTION("NanoKVM-Pro HDMI Module Management");
