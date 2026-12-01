@@ -240,15 +240,11 @@ static struct proc_dir_entry *proc_chip_id_file;
 // static char buffer[128];
 // static int buffer_length;
 static char hdmi_status_buffer[16];
-static char hdmi_status_write_buffer[16];
 static char hdmi_width_buffer[16];
 static char hdmi_height_buffer[16];
 static char csi_power_buffer[16];
 static char hdmi_power_buffer[16];
 static char loopout_power_buffer[16];
-static char csi_power_write_buffer[16];
-static char hdmi_power_write_buffer[16];
-static char loopout_power_write_buffer[16];
 static char hdmi_fps_buffer[16];
 static char hdmi_hdcp_buffer[16];
 static char audio_sample_rate_buffer[16];
@@ -259,15 +255,11 @@ static char hdmi_edid_snapshot_buffer[256];
 static char hdmi_version_buffer[32] = {0};
 
 static int hdmi_status_buffer_length;
-// static int hdmi_status_write_buffer_length;
 static int hdmi_width_buffer_length;
 static int hdmi_height_buffer_length;
 static int csi_power_buffer_length;
 static int hdmi_power_buffer_length;
 static int loopout_power_buffer_length;
-static int csi_power_write_buffer_length;
-static int hdmi_power_write_buffer_length;
-static int loopout_power_write_buffer_length;
 static int hdmi_fps_buffer_length;
 static int hdmi_hdcp_buffer_length;
 static int audio_sample_rate_buffer_length;
@@ -276,6 +268,43 @@ static int hdmi_tx_status_buffer_length;
 static int hdmi_edid_buffer_length;
 static int hdmi_edid_snapshot_buffer_length;
 static int hdmi_version_buffer_length;
+
+/* Populate all /proc signal-info buffers with the inactive defaults. */
+static void lt6911_reset_signal_proc_buffers(void)
+{
+    snprintf(hdmi_status_buffer, sizeof(hdmi_status_buffer), "disappear\n");
+    hdmi_status_buffer_length = strlen(hdmi_status_buffer);
+    snprintf(hdmi_width_buffer, sizeof(hdmi_width_buffer), "0\n");
+    hdmi_width_buffer_length = strlen(hdmi_width_buffer);
+    snprintf(hdmi_height_buffer, sizeof(hdmi_height_buffer), "0\n");
+    hdmi_height_buffer_length = strlen(hdmi_height_buffer);
+    snprintf(hdmi_fps_buffer, sizeof(hdmi_fps_buffer), "0\n");
+    hdmi_fps_buffer_length = strlen(hdmi_fps_buffer);
+    snprintf(hdmi_hdcp_buffer, sizeof(hdmi_hdcp_buffer), "no hdcp\n");
+    hdmi_hdcp_buffer_length = strlen(hdmi_hdcp_buffer);
+    snprintf(audio_sample_rate_buffer, sizeof(audio_sample_rate_buffer), "disappear\n");
+    audio_sample_rate_buffer_length = strlen(audio_sample_rate_buffer);
+}
+
+/* Caller must hold lt6911_xfer_mutex. */
+static void lt6911_clear_signal_buffers(void)
+{
+    lt6911_reset_last_mode();
+    WRITE_ONCE(last_signal_state, 0);
+    WRITE_ONCE(nosig_poll_ms, LT6911_NOSIG_POLL_MIN_MS);
+    lt6911_reset_signal_proc_buffers();
+}
+
+static void lt6911_schedule_nosig_poll(void)
+{
+    unsigned int delay;
+
+    if (!READ_ONCE(lt6911_powered) || READ_ONCE(lt6911_stopping))
+        return;
+    delay = READ_ONCE(nosig_poll_ms);
+    mod_delayed_work(system_wq, &hdmi_poll_work, msecs_to_jiffies(delay));
+    WRITE_ONCE(nosig_poll_ms, min_t(unsigned int, delay * 2, LT6911_NOSIG_POLL_MAX_MS));
+}
 
 #define READ_WIDTH_FLAG 0x01
 #define READ_HEIGHT_FLAG 0x02
@@ -358,50 +387,47 @@ ssize_t proc_csi_power_read(struct file *file, char __user *user_buffer, size_t 
 
 ssize_t proc_csi_power_write(struct file *file, const char __user *user_buffer, size_t count, loff_t *offset)
 {
+    char buf[16];
     int ret;
 
-    if (count > sizeof(csi_power_write_buffer) - 1) {
-        return -EINVAL; // Buffer overflow
+    if (count == 0 || count > sizeof(buf) - 1) {
+        return -EINVAL; // Buffer overflow or empty write
     }
 
-    if (copy_from_user(csi_power_write_buffer, user_buffer, count)) {
+    if (copy_from_user(buf, user_buffer, count)) {
         return -EFAULT; // Copy failed
     }
 
-    csi_power_write_buffer[count] = '\0'; // Null-terminate the string
-    csi_power_write_buffer_length = count; // Update buffer length
+    buf[count] = '\0'; // Null-terminate the string
 
     // check if "on" or "off"
-    if ((strncmp(csi_power_write_buffer, "on", 2) == 0) || (strncmp(csi_power_write_buffer, "1", 1) == 0)) {
+    if ((strncmp(buf, "on", 2) == 0) || (strncmp(buf, "1", 1) == 0)) {
         mutex_lock(&lt6911_xfer_mutex);
         ret = lt6911_pwr_ctrl(1);
         mutex_unlock(&lt6911_xfer_mutex);
         if (ret < 0) {
             return -EIO; // Power control failed
         }
-        // Allow LT6911 MCU 250ms to exit power-on reset before querying state
-        schedule_delayed_work(&hdmi_poll_work, msecs_to_jiffies(LT6911_POR_SETTLE_MS));
-        // printk(KERN_INFO "Turning HDMI power on, buffer: %s\n", hdmi_power_buffer);
-    } else if ((strncmp(csi_power_write_buffer, "off", 3) == 0) || (strncmp(csi_power_write_buffer, "0", 1) == 0)) {
-        cancel_delayed_work_sync(&hdmi_poll_work);
-        // Wait for any transaction in flight, then cut power between two.
+        // Allow LT6911 MCU 250ms to exit power-on reset before querying state,
+        // overriding any stale backed-off poll timer.
+        if (!READ_ONCE(lt6911_stopping))
+            mod_delayed_work(system_wq, &hdmi_poll_work, msecs_to_jiffies(LT6911_POR_SETTLE_MS));
+    } else if ((strncmp(buf, "off", 3) == 0) || (strncmp(buf, "0", 1) == 0)) {
+        // Cut power and reset mode/proc buffers under lt6911_xfer_mutex before
+        // cancelling work so an in-flight handler cannot re-arm behind cancel.
         mutex_lock(&lt6911_xfer_mutex);
         ret = lt6911_pwr_ctrl(0);
         if (ret == 0)
-            lt6911_reset_last_mode();
+            lt6911_clear_signal_buffers();
         mutex_unlock(&lt6911_xfer_mutex);
         if (ret < 0) {
             return -EIO; // Power control failed
         }
-        // update hdmi_status_buffer
-        snprintf(hdmi_status_buffer, sizeof(hdmi_status_buffer), "disappear\n");
-        hdmi_status_buffer_length = strlen(hdmi_status_buffer);
+        cancel_delayed_work_sync(&hdmi_poll_work);
 
         atomic_inc(&lt6911_ctx.status);
         wake_up_interruptible(&lt6911_ctx.wait_queue);
-        // printk(KERN_INFO "Turning HDMI power off, buffer: %s\n", hdmi_power_buffer);
     } else {
-        // printk(KERN_INFO "Turning HDMI power error\n");
         return -EINVAL; // Invalid input
     }
 
@@ -416,36 +442,50 @@ ssize_t proc_hdmi_power_read(struct file *file, char __user *user_buffer, size_t
 
 ssize_t proc_hdmi_power_write(struct file *file, const char __user *user_buffer, size_t count, loff_t *offset)
 {
+    char buf[16];
+    int ret;
 
-    if (count > sizeof(hdmi_power_write_buffer) - 1) {
-        return -EINVAL; // Buffer overflow
+    if (count == 0 || count > sizeof(buf) - 1) {
+        return -EINVAL; // Buffer overflow or empty write
     }
 
-    if (copy_from_user(hdmi_power_write_buffer, user_buffer, count)) {
+    if (copy_from_user(buf, user_buffer, count)) {
         return -EFAULT; // Copy failed
     }
 
-    hdmi_power_write_buffer[count] = '\0'; // Null-terminate the string
-    hdmi_power_write_buffer_length = count; // Update buffer length
+    buf[count] = '\0'; // Null-terminate the string
 
     // check if "on" or "off"
-    if ((strncmp(hdmi_power_write_buffer, "on", 2) == 0) || (strncmp(hdmi_power_write_buffer, "1", 1) == 0)) {
-        if (lt86102_pwr_ctrl(1) < 0) {
-            return -EIO; // Power control failed
-        }
-        printk(KERN_INFO "Turning HDMI power on, buffer: %s\n", hdmi_power_buffer);
-        schedule_delayed_work(&hdmi_poll_work, msecs_to_jiffies(1000));
-    } else if ((strncmp(hdmi_power_write_buffer, "off", 3) == 0) || (strncmp(hdmi_power_write_buffer, "0", 1) == 0)) {
-        cancel_delayed_work_sync(&hdmi_poll_work);
-        if (lt86102_pwr_ctrl(0) < 0) {
-            return -EIO; // Power control failed
-        }
+    if ((strncmp(buf, "on", 2) == 0) || (strncmp(buf, "1", 1) == 0)) {
         mutex_lock(&lt6911_xfer_mutex);
-        lt6911_reset_last_mode();
+        ret = lt86102_pwr_ctrl(1);
+        if (ret == 0) {
+            WRITE_ONCE(nosig_poll_ms, LT6911_NOSIG_POLL_MIN_MS);
+            WRITE_ONCE(last_signal_state, -1);
+            printk(KERN_INFO "Turning HDMI power on, buffer: %s\n", hdmi_power_buffer);
+        }
         mutex_unlock(&lt6911_xfer_mutex);
-        printk(KERN_INFO "Turning HDMI power off, buffer: %s\n", hdmi_power_buffer);
+        if (ret < 0) {
+            return -EIO; // Power control failed
+        }
+        if (READ_ONCE(lt6911_powered) && !READ_ONCE(lt6911_stopping))
+            mod_delayed_work(system_wq, &hdmi_poll_work, msecs_to_jiffies(1000));
+    } else if ((strncmp(buf, "off", 3) == 0) || (strncmp(buf, "0", 1) == 0)) {
+        mutex_lock(&lt6911_xfer_mutex);
+        ret = lt86102_pwr_ctrl(0);
+        if (ret == 0) {
+            lt6911_clear_signal_buffers();
+            printk(KERN_INFO "Turning HDMI power off, buffer: %s\n", hdmi_power_buffer);
+        }
+        mutex_unlock(&lt6911_xfer_mutex);
+        if (ret < 0) {
+            return -EIO; // Power control failed
+        }
+        cancel_delayed_work_sync(&hdmi_poll_work);
+
+        atomic_inc(&lt6911_ctx.status);
+        wake_up_interruptible(&lt6911_ctx.wait_queue);
     } else {
-        // printk(KERN_INFO "Turning HDMI power error\n");
         return -EINVAL; // Invalid input
     }
 
@@ -460,26 +500,32 @@ ssize_t proc_loopout_power_read(struct file *file, char __user *user_buffer, siz
 
 ssize_t proc_loopout_power_write(struct file *file, const char __user *user_buffer, size_t count, loff_t *offset)
 {
+    char buf[16];
+    int ret;
 
-    if (count > sizeof(loopout_power_write_buffer) - 1) {
-        return -EINVAL; // Buffer overflow
+    if (count == 0 || count > sizeof(buf) - 1) {
+        return -EINVAL; // Buffer overflow or empty write
     }
 
-    if (copy_from_user(loopout_power_write_buffer, user_buffer, count)) {
+    if (copy_from_user(buf, user_buffer, count)) {
         return -EFAULT; // Copy failed
     }
 
-    loopout_power_write_buffer[count] = '\0'; // Null-terminate the string
-    loopout_power_write_buffer_length = count; // Update buffer length
+    buf[count] = '\0'; // Null-terminate the string
 
-    // printk(KERN_INFO "Turning HDMI loopout power on, buffer: %s\n", loopout_power_write_buffer);
     // check if "on" or "off"
-    if ((strncmp(loopout_power_write_buffer, "on", 2) == 0) || (strncmp(loopout_power_write_buffer, "1", 1) == 0)) {
-        if (set_hdmi_loopout(1) < 0) {
+    if ((strncmp(buf, "on", 2) == 0) || (strncmp(buf, "1", 1) == 0)) {
+        mutex_lock(&lt6911_xfer_mutex);
+        ret = set_hdmi_loopout(1);
+        mutex_unlock(&lt6911_xfer_mutex);
+        if (ret < 0) {
             return -EIO; // Power control failed
         }
-    } else if ((strncmp(loopout_power_write_buffer, "off", 3) == 0) || (strncmp(loopout_power_write_buffer, "0", 1) == 0)) {
-        if (set_hdmi_loopout(0) < 0) {
+    } else if ((strncmp(buf, "off", 3) == 0) || (strncmp(buf, "0", 1) == 0)) {
+        mutex_lock(&lt6911_xfer_mutex);
+        ret = set_hdmi_loopout(0);
+        mutex_unlock(&lt6911_xfer_mutex);
+        if (ret < 0) {
             return -EIO; // Power control failed
         }
     } else {
@@ -506,16 +552,19 @@ ssize_t proc_hdmi_status_read(struct file *file, char __user *user_buffer, size_
 
 ssize_t proc_hdmi_status_write(struct file *file, const char __user *user_buffer, size_t count, loff_t *offset)
 {
-    if (count > sizeof(hdmi_status_write_buffer) - 1) {
-        return -EINVAL; // Buffer overflow
+    char buf[16];
+
+    if (count == 0 || count > sizeof(buf) - 1) {
+        return -EINVAL; // Buffer overflow or empty write
     }
 
-    if (copy_from_user(hdmi_status_write_buffer, user_buffer, count)) {
+    if (copy_from_user(buf, user_buffer, count)) {
         return -EFAULT; // Copy failed
     }
+    buf[count] = '\0';
 
     // check input is "ok"
-    if (strncmp(hdmi_status_write_buffer, "ok", 2) == 0) {
+    if (strncmp(buf, "ok", 2) == 0) {
         update_status();
     }
 
@@ -628,9 +677,13 @@ ssize_t proc_hdmi_tx_status_write(struct file *file, const char __user *user_buf
 
     // check input is "0"/"off" or "1"/"on" then ctrl HDMI TXO_PIN
     if (strncmp(buf, "0", 1) == 0 || strncmp(buf, "off", 3) == 0) {
+        mutex_lock(&lt6911_xfer_mutex);
         set_hdmi_loopout(0);
+        mutex_unlock(&lt6911_xfer_mutex);
     } else if (strncmp(buf, "1", 1) == 0 || strncmp(buf, "on", 2) == 0) {
+        mutex_lock(&lt6911_xfer_mutex);
         set_hdmi_loopout(1);
+        mutex_unlock(&lt6911_xfer_mutex);
     } else {
         return -EINVAL;
     }
@@ -742,7 +795,8 @@ ssize_t proc_hdmi_edid_write(struct file *file, const char __user *user_buffer, 
     msleep(100);
     lt6911_pwr_ctrl(1);
     mutex_unlock(&lt6911_xfer_mutex);
-    schedule_delayed_work(&hdmi_poll_work, msecs_to_jiffies(1000));
+    if (!READ_ONCE(lt6911_stopping))
+        mod_delayed_work(system_wq, &hdmi_poll_work, msecs_to_jiffies(1000));
 
     return count;
 }
@@ -967,24 +1021,7 @@ static const struct file_operations proc_chip_id_fops = {
 
 void proc_buffer_init(void)
 {
-    // hdmi_status_buffer = "disappear"
-    snprintf(hdmi_status_buffer, sizeof(hdmi_status_buffer), "disappear\n");
-    hdmi_status_buffer_length = strlen(hdmi_status_buffer);
-    // hdmi_width_buffer = "0"
-    snprintf(hdmi_width_buffer, sizeof(hdmi_width_buffer), "0\n");
-    hdmi_width_buffer_length = strlen(hdmi_width_buffer);
-    // hdmi_height_buffer = "0"
-    snprintf(hdmi_height_buffer, sizeof(hdmi_height_buffer), "0\n");
-    hdmi_height_buffer_length = strlen(hdmi_height_buffer);
-    // hdmi_fps_buffer = "0"
-    snprintf(hdmi_fps_buffer, sizeof(hdmi_fps_buffer), "0\n");
-    hdmi_fps_buffer_length = strlen(hdmi_fps_buffer);
-    // hdmi_hdcp_buffer = "0"
-    snprintf(hdmi_hdcp_buffer, sizeof(hdmi_hdcp_buffer), "no hdcp\n");
-    hdmi_hdcp_buffer_length = strlen(hdmi_hdcp_buffer);
-    // audio_sample_rate_buffer = "0"
-    snprintf(audio_sample_rate_buffer, sizeof(audio_sample_rate_buffer), "disappear\n");
-    audio_sample_rate_buffer_length = strlen(audio_sample_rate_buffer);
+    lt6911_reset_signal_proc_buffers();
 }
 
 /*
@@ -2227,7 +2264,15 @@ int lt6911_get_csi_fps(u16 *p_fps, u16 width, u16 height)
         // printk(KERN_INFO "HDMI Half Pixel Clock: %02x %02x %02x\n", val[0], val[1], val[2]);
 
         clk = ((val[0] & 0x0f) << 16) | (val[1] << 8) | val[2];
+        if (HTotal == 0 || VTotal == 0) {
+            printk(KERN_WARNING "HDMI zero timing total: HTotal=%u VTotal=%u\n", HTotal, VTotal);
+            return -1;
+        }
         fps = (clk * 2000) / (HTotal * VTotal);
+        if (fps == 0) {
+            printk(KERN_WARNING "HDMI calculated zero FPS (clk=%u HTotal=%u VTotal=%u)\n", clk, HTotal, VTotal);
+            return -1;
+        }
     } else if (chip_platform == LT6911_CHIP_LT6911D) {
         if (i2c_read_byte(LT6911D_MANAGE_OFFSET, 0x88, val) != 0) return -1;
         if (i2c_read_byte(LT6911D_MANAGE_OFFSET, 0x89, val+1) != 0) return -1;
@@ -2246,7 +2291,15 @@ int lt6911_get_csi_fps(u16 *p_fps, u16 width, u16 height)
         if (i2c_read_byte(LT6911D_MANAGE_OFFSET, 0x87, val+2) != 0) return -1;
 
         clk = ((val[0] & 0x0f) << 16) | (val[1] << 8) | val[2];
+        if (HTotal == 0 || VTotal == 0) {
+            printk(KERN_WARNING "HDMI zero timing total: HTotal=%u VTotal=%u\n", HTotal, VTotal);
+            return -1;
+        }
         fps = (clk * 2000) / (HTotal * VTotal);
+        if (fps == 0) {
+            printk(KERN_WARNING "HDMI calculated zero FPS (clk=%u HTotal=%u VTotal=%u)\n", clk, HTotal, VTotal);
+            return -1;
+        }
     } else {
         printk(KERN_ERR "Unknown chip platform\n");
         return -1;
@@ -2791,7 +2844,7 @@ int lt6911_str_read(u8 *str)
     return 0;
 }
 
-void hdmi_change_process(u8 hdmi_state)
+int hdmi_change_process(u8 hdmi_state)
 {
     int hdmi_type;
 	u16 height = 0;
@@ -2808,8 +2861,7 @@ void hdmi_change_process(u8 hdmi_state)
         printk(KERN_INFO "Detected HDMI resolution type: %d\n", hdmi_type);
         if (hdmi_type < 0) {
             printk(KERN_ERR "Failed to get HDMI resolution\n");
-            lt6911_disable();
-            return;
+            return -1;
         }
 
         // Update proc file content
@@ -2833,19 +2885,27 @@ void hdmi_change_process(u8 hdmi_state)
             printk(KERN_ERR "Error resolution detected\n");
             atomic_inc(&lt6911_ctx.status);
             wake_up_interruptible(&lt6911_ctx.wait_queue);
-            lt6911_disable();
-            return;
+            return 0;
         default:
             break;
         }
+
+        // Measure HDCP and FPS (which sleeps 20-30 ms) before touching any
+        // /proc buffer so readers cannot see a partially updated mode.
+        hdcp_known = lt6911_get_hdcp_mode(&hdcp_mode) == 0;
+        fps_known = lt6911_get_csi_fps(&fps, width, height) == 0;
+        if (chip_platform != LT6911_CHIP_LT6911C && !fps_known) {
+            printk(KERN_WARNING "Failed to measure valid HDMI FPS for %dx%d; retrying\n",
+                   width, height);
+            return -1;
+        }
+
         snprintf(hdmi_width_buffer, sizeof(hdmi_width_buffer), "%d\n", width);
         snprintf(hdmi_height_buffer, sizeof(hdmi_height_buffer), "%d\n", height);
         hdmi_width_buffer_length = strlen(hdmi_width_buffer);
         hdmi_height_buffer_length = strlen(hdmi_height_buffer);
         printk(KERN_INFO "HDMI resolution: %d x %d\n", width, height);
 
-        // Get HDCP mode
-        hdcp_known = lt6911_get_hdcp_mode(&hdcp_mode) == 0;
         switch (hdcp_mode)
         {
         case 0x00:
@@ -2869,8 +2929,6 @@ void hdmi_change_process(u8 hdmi_state)
         hdmi_hdcp_buffer_length = strlen(hdmi_hdcp_buffer);
         printk(KERN_INFO "HDCP mode: %s\n", hdmi_hdcp_buffer);
 
-        // Get CSI fps
-        fps_known = lt6911_get_csi_fps(&fps, width, height) == 0;
         snprintf(hdmi_fps_buffer, sizeof(hdmi_fps_buffer), "%d\n", fps);
         hdmi_fps_buffer_length = strlen(hdmi_fps_buffer);
         printk(KERN_INFO "HDMI FPS: %d\n", fps);
@@ -2908,6 +2966,7 @@ void hdmi_change_process(u8 hdmi_state)
             wake_up_interruptible(&lt6911_ctx.wait_queue);
         }
 
+        return 0;
     } else if (hdmi_state == 0) {
         lt6911_reset_last_mode();
         // HDMI signal has disappeared
@@ -2926,8 +2985,7 @@ void hdmi_change_process(u8 hdmi_state)
         atomic_inc(&lt6911_ctx.status);
         wake_up_interruptible(&lt6911_ctx.wait_queue);
 
-        lt6911_disable();
-        return;
+        return 0;
     } else {
         // unknown HDMI state
         printk(KERN_ERR "Unknown HDMI state: %d\n", hdmi_state);
@@ -2945,8 +3003,7 @@ void hdmi_change_process(u8 hdmi_state)
         atomic_inc(&lt6911_ctx.status);
         wake_up_interruptible(&lt6911_ctx.wait_queue);
 
-        lt6911_disable();
-        return;
+        return 0;
     }
 }
 
@@ -3006,26 +3063,29 @@ static void get_hdmi_info_handler(struct work_struct *work)
     u8 signal_state = 0;
     int ret;
 
-    if (!lt6911_powered || READ_ONCE(lt6911_stopping))
+    if (!READ_ONCE(lt6911_powered) || READ_ONCE(lt6911_stopping))
         return;
 
     // Defer probing if chip is still within the power-on settling window (250ms)
     if (time_before(jiffies, lt6911_power_on_jiffies + msecs_to_jiffies(LT6911_POR_SETTLE_MS))) {
         unsigned long remaining = (lt6911_power_on_jiffies + msecs_to_jiffies(LT6911_POR_SETTLE_MS)) - jiffies;
-        schedule_delayed_work(&hdmi_poll_work, remaining);
+        mod_delayed_work(system_wq, &hdmi_poll_work, remaining);
         return;
     }
 
     mutex_lock(&lt6911_xfer_mutex);
     // A /proc power-off may have won the race for the lock.
-    if (!lt6911_powered)
+    if (!READ_ONCE(lt6911_powered))
         goto out;
 
-    if (lt6911_enable() < 0)
+    if (lt6911_enable() < 0) {
+        lt6911_schedule_nosig_poll();
         goto out;
+    }
     if (lt6911_disable_watchdog() < 0) {
         printk(KERN_ERR "Failed to disable watchdog\n");
         lt6911_disable();
+        lt6911_schedule_nosig_poll();
         goto out;
     }
 
@@ -3034,21 +3094,27 @@ static void get_hdmi_info_handler(struct work_struct *work)
     if (ret < 0) {
         printk(KERN_ERR "Failed to get HDMI state\n");
         lt6911_disable();
+        lt6911_schedule_nosig_poll();
         goto out;
     }
     pr_debug("HDMI signal state: 0x%02x\n", signal_state);
 
     if (signal_state & 0x01) {
-        WRITE_ONCE(last_signal_state, 1);
-        WRITE_ONCE(nosig_poll_ms, LT6911_NOSIG_POLL_MIN_MS);
         if (force_height != -1 && force_width != -1) {
+            WRITE_ONCE(last_signal_state, 1);
+            WRITE_ONCE(nosig_poll_ms, LT6911_NOSIG_POLL_MIN_MS);
+            cancel_delayed_work(&hdmi_poll_work);
             lt6911_force_resolution(force_width, force_height, force_fps);
+        } else if (hdmi_change_process(1) < 0) {
+            lt6911_schedule_nosig_poll();
+            lt6911_disable();
+            goto out;
         } else {
-            hdmi_change_process(1); // HDMI signal is stable
+            WRITE_ONCE(last_signal_state, 1);
+            WRITE_ONCE(nosig_poll_ms, LT6911_NOSIG_POLL_MIN_MS);
+            cancel_delayed_work(&hdmi_poll_work);
         }
     } else {
-        unsigned int delay = READ_ONCE(nosig_poll_ms);
-
         // Report only the transition to "no signal"; repeating it would wake
         // every poller each time the fallback poll runs.
         if (READ_ONCE(last_signal_state) != 0) {
@@ -3056,10 +3122,7 @@ static void get_hdmi_info_handler(struct work_struct *work)
             hdmi_change_process(0); // HDMI signal is disappearing
         }
         // Retry in case the lock interrupt is missed, backing off while dark.
-        if (lt6911_powered && !READ_ONCE(lt6911_stopping)) {
-            schedule_delayed_work(&hdmi_poll_work, msecs_to_jiffies(delay));
-            WRITE_ONCE(nosig_poll_ms, min_t(unsigned int, delay * 2, LT6911_NOSIG_POLL_MAX_MS));
-        }
+        lt6911_schedule_nosig_poll();
     }
 
     // audio signal
@@ -3074,13 +3137,13 @@ out:
 // Interupt IRQ
 static irqreturn_t gpio_irq_handler(int irq, void *dev_id)
 {
-    if (!client || !lt6911_powered)
+    if (!client || !READ_ONCE(lt6911_powered))
         return IRQ_HANDLED;
 
     // Defer probing if chip is still within the power-on settling window (250ms)
     if (time_before(jiffies, lt6911_power_on_jiffies + msecs_to_jiffies(LT6911_POR_SETTLE_MS))) {
         unsigned long remaining = (lt6911_power_on_jiffies + msecs_to_jiffies(LT6911_POR_SETTLE_MS)) - jiffies;
-        schedule_delayed_work(&hdmi_poll_work, remaining);
+        mod_delayed_work(system_wq, &hdmi_poll_work, remaining);
         return IRQ_HANDLED;
     }
 
@@ -3243,7 +3306,7 @@ module_init(lt6911_manage_init);
 module_exit(lt6911_manage_exit);
 
 MODULE_LICENSE("GPL");
-MODULE_VERSION("0.0.36");
+MODULE_VERSION("0.0.37");
 MODULE_AUTHOR("Z2Z-BuGu");
 MODULE_AUTHOR("916BGAI");
 MODULE_DESCRIPTION("NanoKVM-Pro HDMI Module Management");
