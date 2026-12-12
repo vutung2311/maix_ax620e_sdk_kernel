@@ -124,8 +124,9 @@ err:
 }
 
 EXPORT_SYMBOL_GPL(axera_clk_register_fixed_factor);
-int axera_clk_register_mux(const struct axera_mux_clock *clks, int nums,
-                           struct axera_clock_data *data)
+int axera_clk_register_mux_locked(const struct axera_mux_clock *clks, int nums,
+                                  struct axera_clock_data *data,
+                                  spinlock_t *lock)
 {
     struct clk *clk;
     void __iomem *base = data->base;
@@ -139,7 +140,7 @@ int axera_clk_register_mux(const struct axera_mux_clock *clks, int nums,
                                    base + clks[i].offset,
                                    clks[i].shift, mask,
                                    clks[i].mux_flags, clks[i].table,
-                                   &axera_clk_lock);
+                                   lock);
         if (IS_ERR(clk)) {
             pr_err("%s: failed to register clock %s\n", __func__,
                    clks[i].name);
@@ -154,6 +155,14 @@ err:
     while (i--)
         clk_unregister_mux(data->clk_data.clks[clks[i].id]);
     return PTR_ERR(clk);
+}
+
+EXPORT_SYMBOL_GPL(axera_clk_register_mux_locked);
+
+int axera_clk_register_mux(const struct axera_mux_clock *clks, int nums,
+                           struct axera_clock_data *data)
+{
+    return axera_clk_register_mux_locked(clks, nums, data, &axera_clk_lock);
 }
 
 EXPORT_SYMBOL_GPL(axera_clk_register_mux);

@@ -462,7 +462,7 @@
 		dc-gpios = <&ax_gpio1 11 1>;
 		reset-gpios = <&ax_gpio1 9 1>;
 		te-gpios = <&ax_gpio2 13 1>;
-		debug = <0x1>;
+		debug = <0x0>;
 	};
 };
 

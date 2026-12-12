@@ -16,6 +16,7 @@
 #define pr_fmt(fmt)	KBUILD_MODNAME ": " fmt
 
 #include <linux/clk.h>
+#include <linux/clk-provider.h>
 #include <linux/cpu.h>
 #include <linux/cpu_cooling.h>
 #include <linux/cpufreq.h>
@@ -29,6 +30,7 @@
 #include <linux/slab.h>
 #include <linux/thermal.h>
 #include <linux/soc/axera/ax_boardinfo.h>
+#include <linux/soc/axera/ax_cpu_clk.h>
 #include "../soc/axera/ax_hwinfo/ax_hwinfo.h"
 #include <asm/io.h>
 
@@ -40,6 +42,10 @@ struct private_data {
 	struct thermal_cooling_device *cdev;
 	const char *reg_name;
 	bool have_static_opps;
+	bool fast_mux_ready;
+	u8 num_mux_parents;
+	unsigned int mux_freqs[8];
+	u8 *opp_to_mux;
 };
 
 static struct freq_attr *cpufreq_dt_attr[] = {
@@ -54,7 +60,10 @@ static int set_target(struct cpufreq_policy *policy, unsigned int index)
 	unsigned long freq = policy->freq_table[index].frequency;
 	int ret;
 
-	ret = dev_pm_opp_set_rate(priv->cpu_dev, freq * 1000);
+	if (priv->fast_mux_ready)
+		ret = axera_cpu_clk_fast_set_mux(priv->opp_to_mux[index]);
+	else
+		ret = dev_pm_opp_set_rate(priv->cpu_dev, freq * 1000);
 
 	if (!ret) {
 		arch_set_freq_scale(policy->related_cpus, freq,
@@ -62,6 +71,112 @@ static int set_target(struct cpufreq_policy *policy, unsigned int index)
 	}
 
 	return ret;
+}
+
+static unsigned int axera_fast_switch(struct cpufreq_policy *policy,
+				      unsigned int target_freq)
+{
+	struct private_data *priv = policy->driver_data;
+	unsigned int freq;
+	int index;
+
+	if (!priv || !priv->fast_mux_ready)
+		return 0;
+
+	index = cpufreq_frequency_table_target(policy, target_freq,
+					       CPUFREQ_RELATION_L);
+	if (index < 0)
+		return 0;
+
+	freq = policy->freq_table[index].frequency;
+	if (axera_cpu_clk_fast_set_mux(priv->opp_to_mux[index]))
+		return 0;
+
+	arch_set_freq_scale(policy->related_cpus, freq,
+			    policy->cpuinfo.max_freq);
+	return freq;
+}
+
+static unsigned int axera_cpufreq_get(unsigned int cpu)
+{
+	struct cpufreq_policy *policy = cpufreq_cpu_get_raw(cpu);
+	struct private_data *priv = policy ? policy->driver_data : NULL;
+	u8 idx;
+
+	if (priv && priv->fast_mux_ready) {
+		idx = axera_cpu_clk_fast_get_mux();
+		if (idx < priv->num_mux_parents && priv->mux_freqs[idx])
+			return priv->mux_freqs[idx];
+	}
+
+	return cpufreq_generic_get(cpu);
+}
+
+static void axera_init_fast_mux(struct private_data *priv,
+				struct cpufreq_policy *policy)
+{
+	struct cpufreq_frequency_table *pos;
+	struct clk_hw *hw, *parent_hw;
+	unsigned int num_parents, p;
+	int n_entries = 0, idx;
+
+	if (!axera_cpu_clk_fast_available())
+		return;
+
+	hw = __clk_get_hw(policy->clk);
+	if (!hw)
+		return;
+
+	num_parents = clk_hw_get_num_parents(hw);
+	if (!num_parents || num_parents > ARRAY_SIZE(priv->mux_freqs))
+		return;
+
+	for (p = 0; p < num_parents; p++) {
+		parent_hw = clk_hw_get_parent_by_index(hw, p);
+		if (!parent_hw)
+			return;
+		priv->mux_freqs[p] = clk_hw_get_rate(parent_hw) / 1000;
+	}
+	priv->num_mux_parents = (u8)num_parents;
+
+	while (policy->freq_table[n_entries].frequency != CPUFREQ_TABLE_END)
+		n_entries++;
+	if (!n_entries)
+		return;
+
+	priv->opp_to_mux = kcalloc(n_entries, sizeof(*priv->opp_to_mux),
+				   GFP_KERNEL);
+	if (!priv->opp_to_mux)
+		return;
+
+	cpufreq_for_each_valid_entry_idx(pos, policy->freq_table, idx) {
+		int best = -1;
+		unsigned int best_diff = 1000; /* tolerate kHz rounding <= 1 MHz */
+
+		for (p = 0; p < num_parents; p++) {
+			unsigned int pf = priv->mux_freqs[p];
+			unsigned int diff = (pos->frequency > pf) ?
+					    (pos->frequency - pf) :
+					    (pf - pos->frequency);
+			if (diff == 0) {
+				best = p;
+				break;
+			}
+			if (diff <= best_diff) {
+				best_diff = diff;
+				best = p;
+			}
+		}
+		if (best < 0) {
+			kfree(priv->opp_to_mux);
+			priv->opp_to_mux = NULL;
+			return;
+		}
+		priv->opp_to_mux[idx] = (u8)best;
+	}
+
+	priv->fast_mux_ready = true;
+	policy->fast_switch_possible = true;
 }
 
 /*
@@ -260,17 +375,21 @@ static int cpufreq_init(struct cpufreq_policy *policy)
 
 	/* as AX620Q_CHIP board's cpu max frequence has been set to 1G in spl, so we should modify it here */
 	regs = ioremap(MISC_INFO_ADDR, sizeof(misc_info_t));
-	misc_info = (misc_info_t *) regs;
+	if (regs) {
+		int chip_type;
 
-	if (misc_info->chip_type == (int)AX620Q_CHIP || misc_info->chip_type == (int)AX620QX_CHIP || misc_info->chip_type == (int)AX620QZ_CHIP) {
-		if (dt_cpufreq_early_change_opp_table(policy->cpus, AX620Q_CPU_MAX_REAL_FREQ) < 0) {
-			goto out_free_opp;
+		misc_info = (misc_info_t *)regs;
+		chip_type = misc_info->chip_type;
+		iounmap(regs);
+
+		if (chip_type == (int)AX620Q_CHIP || chip_type == (int)AX620QX_CHIP || chip_type == (int)AX620QZ_CHIP) {
+			if (dt_cpufreq_early_change_opp_table(policy->cpus, AX620Q_CPU_MAX_REAL_FREQ) < 0)
+				goto out_free_opp;
 		}
-	}
-	/* as AX631_CHIP board's cpu max frequence has been set to 1.5G in spl, so we should modify it here */
-	if (misc_info->chip_type == (int)AX631_CHIP) {
-		if (dt_cpufreq_early_change_opp_table(policy->cpus, AX631_CPU_MAX_REAL_FREQ) < 0) {
-			goto out_free_opp;
+		/* as AX631_CHIP board's cpu max frequence has been set to 1.5G in spl, so we should modify it here */
+		if (chip_type == (int)AX631_CHIP) {
+			if (dt_cpufreq_early_change_opp_table(policy->cpus, AX631_CPU_MAX_REAL_FREQ) < 0)
+				goto out_free_opp;
 		}
 	}
 
@@ -327,9 +446,13 @@ static int cpufreq_init(struct cpufreq_policy *policy)
 	policy->cpuinfo.transition_latency = transition_latency;
 	policy->dvfs_possible_from_any_cpu = true;
 
+	if (!name)
+		axera_init_fast_mux(priv, policy);
+
 	return 0;
 
 out_free_cpufreq_table:
+	kfree(priv->opp_to_mux);
 	dev_pm_opp_free_cpufreq_table(cpu_dev, &freq_table);
 out_free_opp:
 	if (priv->have_static_opps)
@@ -349,6 +472,7 @@ static int cpufreq_exit(struct cpufreq_policy *policy)
 	struct private_data *priv = policy->driver_data;
 
 	//cpufreq_cooling_unregister(priv->cdev);
+	kfree(priv->opp_to_mux);
 	dev_pm_opp_free_cpufreq_table(priv->cpu_dev, &policy->freq_table);
 	if (priv->have_static_opps)
 		dev_pm_opp_of_cpumask_remove_table(policy->related_cpus);
@@ -372,7 +496,8 @@ static struct cpufreq_driver dt_cpufreq_driver = {
 	.flags = CPUFREQ_STICKY | CPUFREQ_NEED_INITIAL_FREQ_CHECK,
 	.verify = cpufreq_generic_frequency_table_verify,
 	.target_index = set_target,
-	.get = cpufreq_generic_get,
+	.fast_switch = axera_fast_switch,
+	.get = axera_cpufreq_get,
 	.init = cpufreq_init,
 	.exit = cpufreq_exit,
 	.ready = cpufreq_ready,
