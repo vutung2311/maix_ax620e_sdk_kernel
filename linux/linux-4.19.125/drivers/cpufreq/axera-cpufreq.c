@@ -44,6 +44,7 @@ struct private_data {
 	bool have_static_opps;
 	bool fast_mux_ready;
 	u8 num_mux_parents;
+	unsigned int num_opps;
 	unsigned int mux_freqs[8];
 	u8 *opp_to_mux;
 };
@@ -83,8 +84,13 @@ static unsigned int axera_fast_switch(struct cpufreq_policy *policy,
 	if (!priv || !priv->fast_mux_ready)
 		return 0;
 
-	index = cpufreq_frequency_table_target(policy, target_freq,
-					       CPUFREQ_RELATION_L);
+	if (policy->cached_resolved_idx >= 0 &&
+	    (unsigned int)policy->cached_resolved_idx < priv->num_opps &&
+	    policy->freq_table[policy->cached_resolved_idx].frequency == target_freq)
+		index = policy->cached_resolved_idx;
+	else
+		index = cpufreq_frequency_table_target(policy, target_freq,
+						       CPUFREQ_RELATION_L);
 	if (index < 0)
 		return 0;
 
@@ -175,8 +181,10 @@ static void axera_init_fast_mux(struct private_data *priv,
 		priv->opp_to_mux[idx] = (u8)best;
 	}
 
+	priv->num_opps = (unsigned int)n_entries;
 	priv->fast_mux_ready = true;
 	policy->fast_switch_possible = true;
+	policy->transition_delay_us = 2000;
 }
 
 /*
@@ -471,7 +479,7 @@ static int cpufreq_exit(struct cpufreq_policy *policy)
 {
 	struct private_data *priv = policy->driver_data;
 
-	//cpufreq_cooling_unregister(priv->cdev);
+	cpufreq_cooling_unregister(priv->cdev);
 	kfree(priv->opp_to_mux);
 	dev_pm_opp_free_cpufreq_table(priv->cpu_dev, &policy->freq_table);
 	if (priv->have_static_opps)
@@ -487,9 +495,9 @@ static int cpufreq_exit(struct cpufreq_policy *policy)
 
 static void cpufreq_ready(struct cpufreq_policy *policy)
 {
-	// struct private_data *priv = policy->driver_data;
+	struct private_data *priv = policy->driver_data;
 
-	// priv->cdev = of_cpufreq_cooling_register(policy);
+	priv->cdev = of_cpufreq_cooling_register(policy);
 }
 
 static struct cpufreq_driver dt_cpufreq_driver = {

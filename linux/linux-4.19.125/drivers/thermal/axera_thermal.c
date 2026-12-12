@@ -288,9 +288,15 @@ static int axera_thermal_register_sensor(struct platform_device *pdev,
 		return ret;
 	}
 	trip = of_thermal_get_trip_points(sensor->tzd);
+	if (trip) {
+		int ntrips = of_thermal_get_ntrips(sensor->tzd);
 
-	for (i = 0; i < of_thermal_get_ntrips(sensor->tzd); i++) {
-		sensor->thres[i] = trip[i].temperature;
+		for (i = 0; i < ntrips && i < ARRAY_SIZE(sensor->thres); i++) {
+			int t = trip[i].temperature;
+
+			/* Standard DT trips are in millidegrees C; temp2step() takes degrees C. */
+			sensor->thres[i] = (t >= 1000) ? (t / 1000) : t;
+		}
 	}
 	return 0;
 }
