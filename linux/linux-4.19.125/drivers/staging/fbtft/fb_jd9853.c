@@ -17,6 +17,7 @@
 #include <linux/gpio.h>
 #include <linux/workqueue.h>
 #include <linux/timer.h>
+#include <linux/mm.h>
 #include <asm/unaligned.h>
 
 #include "fbtft.h"
@@ -24,6 +25,7 @@
 #define DRVNAME "fb_jd9853"
 #define JD9853_IPS_GAMMA ""
 #define TIMER_INV_MS 5000
+#define JD9853_MAX_DMA_CHUNK ((size_t)61440)
 
 static int debug_on = 0;
 module_param(debug_on, int, 0644);
@@ -383,8 +385,11 @@ static int jd9853_write_frame(struct fbtft_par *par, const u8 *src, size_t len)
 		return ret;
 	}
 
-	/* Stream directly from the already byte-swapped frame buffer in PAGE_SIZE chunks. */
-	chunk = par->txbuf.len;
+	/*
+	 * Stream linear-mapped frame buffers in 60 KiB (< 64 KiB max_seg_size)
+	 * single-SG chunks to cut SPI DMA IRQs per frame from 27 down to 2.
+	 */
+	chunk = virt_addr_valid(src) ? JD9853_MAX_DMA_CHUNK : par->txbuf.len;
 	while (remain) {
 		size_t to_send = min(chunk, remain);
 
@@ -616,5 +621,5 @@ MODULE_ALIAS("platform:jd9853");
 
 MODULE_DESCRIPTION("FB driver for the JD9853 LCD Controller");
 MODULE_AUTHOR("iawak9lkm");
-MODULE_VERSION("0.0.2");
+MODULE_VERSION("0.0.3");
 MODULE_LICENSE("GPL");
