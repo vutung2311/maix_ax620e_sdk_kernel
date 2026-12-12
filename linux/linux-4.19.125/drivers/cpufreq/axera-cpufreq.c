@@ -184,7 +184,6 @@ static void axera_init_fast_mux(struct private_data *priv,
 	priv->num_opps = (unsigned int)n_entries;
 	priv->fast_mux_ready = true;
 	policy->fast_switch_possible = true;
-	policy->transition_delay_us = 2000;
 }
 
 /*
